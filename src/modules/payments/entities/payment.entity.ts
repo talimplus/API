@@ -107,6 +107,17 @@ export class Payment {
   lessonsExcused: number;
 
   /**
+   * Shu oy davlat reestri bo'yicha: o'quvchidan pul olinmaydi (`amountDue = 0`),
+   * o'qituvchi foizi `registryAmount` dan hisoblanadi.
+   */
+  @Column({ default: false })
+  isRegistry: boolean;
+
+  /** Reestr oyi: guruh narxi × (billable / planned). Oddiy oyda 0. */
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  registryAmount: number;
+
+  /**
    * Reception qo'lda chiqarib tashlagan summa (manual exclusion).
    * amountDue hisoblanganda oxirida ayiriladi:
    *   amountDue = prorated * (1 - discount/100) - manualExcludedAmount.

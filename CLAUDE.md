@@ -112,6 +112,7 @@ Yangi servis metodi yozayotganda `organizationId` parametri **majburiy**.
 | `telegram` | `/telegram` | **ota-onalar boti** — QR ulanish, to'lov/davomat/qarz xabarlari |
 | `statistics` | `/statistics/dashboard`, `/statistics/overview`, `/statistics/trend`, `/statistics/details/:kind`, `/teachers/me/dashboard` | dashboard ko'rsatkichlari. **Kun oralig'idagi statistika** (2026-11-16, `StatisticsOverviewService` + `StatisticsDetailsService`, `statistics-range.util.ts`): `fromDate/toDate` (YYYY-MM-DD, inclusive, default joriy oy). Kassa — pul haqiqatan qaysi kunda harakatlangan: tasdiqlangan cheklar `COALESCE(paidAt, receivedAt, createdAt)` kuni (ko'chirilgan chek emas), `refundedAt`, xarajat (`forMonth` oyi ichida kiritilgan bo'lsa — `createdAt` kuni, aks holda oyning 1-sanasi), `staff_salary_payments.paidAt` + avans `createdAt`; `balance = kirim − qaytarilgan − xarajat − oylik`. O'quvchi to'lovlari/qarz — oraliq **tegadigan oylar** bo'yicha. `details/{income,expenses,salaries,students,debts}` — blok ortidagi qatorlar (`summary` blok raqamiga teng). `trend?months=6|12` — sahifa davriga bog'liq emas. Eski `/statistics/dashboard` (oy bo'yicha) eski front uchun saqlangan; **o'qituvchi dashboardi** (`TeacherDashboardService`, `teacher.dashboard`): o'z guruhlari bo'yicha oy to'lovlari, qarz, davomat, 6 oylik trend, qarzdorlar; `groups[].students` — guruhning shu oydagi BARCHA o'quvchilari (a'zolik oynasi / shu oy qatori / eski qarz) holati va summalari bilan. O'qituvchi doim o'zini ko'radi, boshqa rol `teacherId` bilan |
 | `audit-logs` | `/audit-logs` | **harakatlar jurnali** — global interceptor, har bir o'zgartiruvchi so'rov (6.12) |
+| `registry` | `/registry` | **davlat reestri** — filial sozlamasi, davlat puli, oyma-oy hisob (6.13). Tarix — alohida `RegistryPeriodsModule` (billing ham shuni o'qiydi) |
 | `student-history` | `/students/:id/timeline` | **o'quvchi tarixi** (timeline) + `student_events` jurnali (6.5.3) |
 | `lessons` | — | **bo'sh stub modul** (entity bor, logika yo'q) |
 
@@ -982,6 +983,50 @@ Swagger `summary`, obyekt (`entityId` — `:id` yoki yaratilgan yozuv `id` si),
   `GET /audit-logs/:id` (body bilan). Ruxsat `audit.view` (presetlarda yo'q — admin).
   Tashkilot bo'yicha, `centerId` filtri yo'q (`centerId` ustuni faqat ma'lumot).
 - Tozalash cron'i yo'q — jadval o'sib boradi (indekslar `organizationId, createdAt`).
+
+### 6.13 Davlat reestri (`registry`, 2026-11-29)
+
+Reestrdagi o'quvchining oylik to'lovini davlat qoplaydi. Davlat tizimi bilan
+integratsiya **yo'q** — o'quvchida belgi, davlat tushirgan pul har oy qo'lda.
+Migratsiya `…079`.
+
+| Jadval / ustun | Ma'no |
+|---|---|
+| `center_registry_periods (centerId, fromMonth, enabled)` + `centers.registryEnabled` | filial sozlamasi, oyga bog'langan (ustun — joriy nusxa) |
+| `student_registry_periods (studentId, fromMonth, isRegistry)` + `students.isRegistry` | o'quvchi belgisi tarixi (ustun — admin oxirgi kiritgani) |
+| `payments.isRegistry` / `registryAmount` | shu oy reestr bo'yicha hisoblandimi va o'qituvchi foizi olinadigan summa |
+| `registry_state_payments (centerId, forMonth, amount, note)` | davlat shu oy filialga tushirgan pul |
+
+- Oy uchun qiymat — `fromMonth <= oy` ga mos ENG OXIRGI qator; qator yo'q — reestr **yo'q**
+  (`pickRegistryValue`). Oy reestrda = filial yoqilgan **va** o'quvchi belgilangan.
+- **Hisob** (`computeMonthBilling`): reestr oyida `amountDue = 0`, status `paid`;
+  `registryAmount = guruh narxi (shu oy, group_fee_periods) × billable / planned`. Shaxsiy narx,
+  chegirma va tekin oy reestr oyiga **tegmaydi**. Proratsiya (oy o'rtasida kelish/ketish, pauza) —
+  oddiy qoida bilan.
+- **O'qituvchi**: komissiya asosi = `amountPaid + registryAmount` (`sumPaidForGroupMonth`,
+  `splitPaidForGroupMonth`). Pul tushishini kutmaydi — qator yaratilganda/qayta hisoblanganda
+  daromad darhol qayta hisoblanadi. O'qituvchi almashgan oyda — darslar bo'yicha bo'linadi.
+- **Reestr qatori "ochiq"**: `openPaymentsQuery` `status != paid OR isRegistry` — 0/0 paid bo'lsa ham
+  qayta hisoblanadi (ulush darslar bilan o'zgaradi, belgi olinsa qarz paydo bo'ladi).
+- **Belgi** (`PUT/POST /students` `isRegistry`, ruxsat `students.registry`, filial o'chiq — 422):
+  qo'yilsa shu oydan, lekin shu oy pul olingan bo'lsa (`amountPaid > 0` yoki pending chek, istalgan
+  guruh) — pul shu oyda qoladi, reestr **keyingi oydan** (`registry.deferred = true` javobda);
+  olib tashlansa — shu oydan. Joriy oy qatorlari force qayta hisoblanadi
+  (`recalculateCurrentMonthForRegistry`). O'quvchining BARCHA guruhlariga.
+- **Filial sozlamasi** (`PUT /registry/settings`, `registry.manage`): SHU OYDAN. O'chirilsa reestr
+  o'quvchilari shu oydan oddiy to'lovga, o'tgan oylar tegilmaydi, **belgilar saqlanadi**; qayta
+  yoqilsa ular yana reestrda (shu oy pul olinganlar — keyingi oydan). Front `flaggedStudents > 0`
+  da ogohlantiradi.
+- **Sahifa** (`GET /registry/months|month`, `registry.view`, `centerId` ⊕): o'qituvchiga berilgan =
+  `registryAmount × ulush × shu oy foizi` (`teacherFractionsForRows`); foyda = davlat puli −
+  o'qituvchilarga berilgan (`null` — kiritilmagan). `PUT /registry/state-payments` (`registry.manage`)
+  — `amount: null` o'chiradi, kelajak oy — 422.
+- Batafsil oylikda (`StaffSalaryDetailsService`) guruh qatorida `registry` — shundan davlat qismi.
+- Ssenariy (lokal, API orqali, 2026-11-29): filial o'chiqda belgi — 422; yoqish; belgi → qator
+  0/0 paid, `registryAmount` 400 000; o'qituvchi daromadi (370 000 + 400 000 + 100 000 naqd) × 50%
+  = 435 000; shu oy chek bor o'quvchi — keyingi oydan; davlat puli 900 000 → foyda 380 000; kelajak
+  oy — 422; o'chirish → qatorlar qarz bilan, belgi saqlandi; qayta yoqish → yana reestr; belgini
+  olish → shu oydan qarz.
 
 ## 7. Migratsiyalar
 

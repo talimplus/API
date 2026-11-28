@@ -24,6 +24,8 @@ import { Subject } from '@/modules/subjects/entities/subjects.entity';
 import { EnrollmentsModule } from '@/modules/enrollments/enrollments.module';
 import { StudentBaseDiscountModule } from '@/modules/students/student-base-discount.module';
 import { StudentHistoryModule } from '@/modules/student-history/student-history.module';
+import { RegistryPeriodsModule } from '@/modules/registry/registry-periods.module';
+import { StudentRegistryService } from '@/modules/students/student-registry.service';
 
 @Module({
   imports: [
@@ -42,6 +44,7 @@ import { StudentHistoryModule } from '@/modules/student-history/student-history.
     EnrollmentsModule,
     StudentBaseDiscountModule,
     StudentHistoryModule,
+    RegistryPeriodsModule,
     RolesModule,
     forwardRef(() => GroupsModule),
     forwardRef(() => ReferralsModule),
@@ -57,6 +60,7 @@ import { StudentHistoryModule } from '@/modules/student-history/student-history.
     StudentsService,
     StudentStartDateService,
     StudentPersonalFeeService,
+    StudentRegistryService,
   ],
   exports: [StudentsService],
 })

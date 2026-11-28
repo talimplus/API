@@ -117,6 +117,15 @@ export const PERMISSION_GROUPS: PermissionGroupDef[] = [
         },
       },
       {
+        // Presetlarda yo'q — default faqat admin: reestr belgisi o'quvchini
+        // to'lovdan ozod qiladi (pulni davlat to'laydi).
+        key: 'students.registry',
+        label: {
+          uz: 'O‘quvchiga davlat reestri belgisini qo‘yish/olib tashlash',
+          ru: 'Отметка ученика в государственном реестре',
+        },
+      },
+      {
         key: 'students.transfer',
         label: {
           uz: 'Boshqa guruhga ko‘chirish',
@@ -475,6 +484,26 @@ export const PERMISSION_GROUPS: PermissionGroupDef[] = [
         label: {
           uz: 'Davomatni tasdiqlash va qo‘lda kiritish',
           ru: 'Подтверждение и ручной ввод посещаемости',
+        },
+      },
+    ],
+  },
+  {
+    key: 'registry',
+    label: { uz: 'Davlat reestri', ru: 'Государственный реестр' },
+    permissions: [
+      {
+        key: 'registry.view',
+        label: {
+          uz: 'Reestr hisob-kitobini ko‘rish',
+          ru: 'Просмотр расчётов по реестру',
+        },
+      },
+      {
+        key: 'registry.manage',
+        label: {
+          uz: 'Davlat pulini kiritish va reestrni yoqish/o‘chirish',
+          ru: 'Ввод денег от государства и включение реестра',
         },
       },
     ],

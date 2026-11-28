@@ -148,6 +148,8 @@ export interface ResolvedDiscount {
   }>;
 }
 
+import { RegistryPeriodsService } from '@/modules/registry/registry-periods.service';
+
 @Injectable()
 export class PaymentsService {
   private readonly logger = new Logger(PaymentsService.name);
@@ -175,6 +177,7 @@ export class PaymentsService {
     private readonly telegramNotifier: TelegramNotifierService,
     private readonly dataSource: DataSource,
     private readonly studentEvents: StudentEventsService,
+    private readonly registryPeriods: RegistryPeriodsService,
   ) {}
 
   /**
@@ -1142,6 +1145,9 @@ export class PaymentsService {
           refundedAmount: Number(p.refundedAmount ?? 0),
           // keyingi oylarga o'tishini kutayotgan ortiqcha pul
           creditAmount: Number((p as any).creditAmount ?? 0),
+          // davlat reestri oyi: o'quvchi to'lamaydi, o'qituvchi shu summadan foiz oladi
+          isRegistry: !!p.isRegistry,
+          registryAmount: Number(p.registryAmount ?? 0),
         };
       }),
     );
@@ -1235,6 +1241,14 @@ export class PaymentsService {
         createdAt: student.createdAt,
         centerId: student.centerId,
         centerName: (student as any).center?.name ?? null,
+        // Reestr belgisi (admin kiritgani) va shu oy haqiqatan reestrdami
+        // (filial sozlamasi + belgi tarixi; pul olingan oy — keyingi oydan).
+        isRegistry: !!student.isRegistry,
+        registryThisMonth: await this.registryPeriods.isRegistryForMonth(
+          student.id,
+          student.centerId,
+          this.registryPeriods.currentMonth(),
+        ),
         subject: student.subject
           ? { id: student.subject.id, name: (student.subject as any).name }
           : null,
@@ -1617,6 +1631,7 @@ export class PaymentsService {
     this.basePeriodsCache.clear();
     this.groupFeePeriodsCache.clear();
     this.primaryGroupCache.clear();
+    this.registryPeriods.clearCache();
   }
 
   /** Guruhning jadval tarixi, pauzalari va bayramlari (keshlangan). */
@@ -2517,6 +2532,10 @@ export class PaymentsService {
     discountPercent: number;
     discountAmount: number;
     amountDue: number;
+    /** Davlat reestri oyi: o'quvchidan pul olinmaydi (`amountDue = 0`). */
+    isRegistry: boolean;
+    /** Reestr oyida o'qituvchi foizi olinadigan summa: guruh narxi × darslar ulushi. */
+    registryAmount: number;
   }> {
     const {
       student,
@@ -2562,9 +2581,17 @@ export class PaymentsService {
           group.id,
           forMonth,
         );
+    // Davlat reestri: o'quvchi to'lamaydi, o'qituvchi esa guruh narxidan
+    // foizini oladi — tekin oy, chegirma va shaxsiy narx bu oyga tegmaydi.
+    const isRegistry = await this.registryPeriods.isRegistryForMonth(
+      student.id,
+      student.centerId,
+      forMonth,
+    );
     // Preview nusxalari bilan hisoblangan tekin davr umumiy keshga tushmaydi.
-    const freeWindow =
-      freeWindowOverride !== undefined
+    const freeWindow = isRegistry
+      ? null
+      : freeWindowOverride !== undefined
         ? freeWindowOverride
         : await this.resolveFreeWindow(student);
     const { lessonsPlanned, lessonsBillable, billableDates, lessonsPaused } =
@@ -2584,6 +2611,25 @@ export class PaymentsService {
       ? await this.countExcusedOnDates(group.id, student.id, billableDates)
       : 0;
     const effectiveBillable = lessonsBillable;
+
+    if (isRegistry) {
+      const groupFee = await this.resolveGroupFeeForMonth(group, forMonth);
+      const registryAmount = lessonsPlanned
+        ? this.round2(groupFee * (lessonsBillable / lessonsPlanned))
+        : 0;
+      return {
+        studentActiveStart,
+        lessonsPlanned,
+        lessonsBillable,
+        lessonsExcused,
+        effectiveBillable,
+        discountPercent: 0,
+        discountAmount: 0,
+        amountDue: 0,
+        isRegistry,
+        registryAmount,
+      };
+    }
 
     const { percent: discountPercent, amount: discountAmount } =
       await this.resolveDiscountForMonth({
@@ -2621,6 +2667,8 @@ export class PaymentsService {
       discountPercent,
       discountAmount,
       amountDue,
+      isRegistry: false,
+      registryAmount: 0,
     };
   }
 
@@ -2863,14 +2911,22 @@ export class PaymentsService {
         plannedStudyUntilDate: p.plannedStudyUntilDate,
       });
 
-      const { lessonsPlanned, lessonsBillable, lessonsExcused, amountDue } =
-        await this.computeMonthBilling({
-          student: p.student,
-          group: p.group,
-          forMonth,
-          studentActiveEndExclusive,
-          manualExcludedAmount: Number(p.manualExcludedAmount ?? 0),
-        });
+      const {
+        lessonsPlanned,
+        lessonsBillable,
+        lessonsExcused,
+        amountDue,
+        isRegistry,
+        registryAmount,
+      } = await this.computeMonthBilling({
+        student: p.student,
+        group: p.group,
+        forMonth,
+        studentActiveEndExclusive,
+        manualExcludedAmount: Number(p.manualExcludedAmount ?? 0),
+      });
+      p.isRegistry = isRegistry;
+      p.registryAmount = registryAmount as any;
 
       const { dueDate, hardDueDate } = this.computeDueDates(forMonth, timezone);
 
@@ -2983,13 +3039,21 @@ export class PaymentsService {
 
       // Chiqish chegarasini computeMonthBilling a'zolik oynasidan (leftAt)
       // o'zi oladi — bu yerda qo'shimcha chegara bermaymiz.
-      const { lessonsPlanned, lessonsBillable, lessonsExcused, amountDue } =
-        await this.computeMonthBilling({
-          student: p.student,
-          group: p.group,
-          forMonth,
-          manualExcludedAmount: Number(p.manualExcludedAmount ?? 0),
-        });
+      const {
+        lessonsPlanned,
+        lessonsBillable,
+        lessonsExcused,
+        amountDue,
+        isRegistry,
+        registryAmount,
+      } = await this.computeMonthBilling({
+        student: p.student,
+        group: p.group,
+        forMonth,
+        manualExcludedAmount: Number(p.manualExcludedAmount ?? 0),
+      });
+      p.isRegistry = isRegistry;
+      p.registryAmount = (lessonsBillable ? registryAmount : 0) as any;
 
       const amountPaid = Number(p.amountPaid ?? 0);
 
@@ -3819,7 +3883,10 @@ export class PaymentsService {
 
     // O'qilgan paytdagi pul holati — saqlashda solishtiriladi (parallel
     // tasdiqlangan chekni ustidan yozib yubormaslik uchun).
-    const readMoney = new Map<number, { paid: number; refunded: number }>();
+    const readMoney = new Map<
+      number,
+      { paid: number; refunded: number; registry: string }
+    >();
     const snapshot = (p: any) =>
       [
         Number(p.amountDue ?? 0),
@@ -3831,6 +3898,8 @@ export class PaymentsService {
         p.status,
         p.dueDate ? dayjs(p.dueDate).format('YYYY-MM-DD') : null,
         p.hardDueDate ? dayjs(p.hardDueDate).format('YYYY-MM-DD') : null,
+        p.isRegistry ? 1 : 0,
+        Number(p.registryAmount ?? 0),
       ].join('|');
     const before = new Map<number, string>();
 
@@ -3840,6 +3909,7 @@ export class PaymentsService {
       readMoney.set(p.id, {
         paid: Number(p.amountPaid ?? 0),
         refunded: Number(p.refundedAmount ?? 0),
+        registry: `${p.isRegistry ? 1 : 0}|${Number(p.registryAmount ?? 0)}`,
       });
       before.set(p.id, snapshot(p));
 
@@ -3853,18 +3923,28 @@ export class PaymentsService {
         plannedStudyUntilDate: p.plannedStudyUntilDate,
       });
 
-      const { lessonsPlanned, lessonsBillable, lessonsExcused, amountDue } =
-        await this.computeMonthBilling({
-          student: p.student,
-          group: p.group,
-          forMonth,
-          studentActiveEndExclusive,
-          manualExcludedAmount: Number(p.manualExcludedAmount ?? 0),
-        });
+      const {
+        lessonsPlanned,
+        lessonsBillable,
+        lessonsExcused,
+        amountDue,
+        isRegistry,
+        registryAmount,
+      } = await this.computeMonthBilling({
+        student: p.student,
+        group: p.group,
+        forMonth,
+        studentActiveEndExclusive,
+        manualExcludedAmount: Number(p.manualExcludedAmount ?? 0),
+      });
 
       const wasPaid = p.status === PaymentStatus.PAID;
+      // Reestr qatori (0/0 "paid") har doim yangilanadi: o'qituvchi ulushi
+      // (`registryAmount`) darslar/narx bilan o'zgaradi, belgi olinsa qarz paydo bo'ladi.
       if (
         wasPaid &&
+        !p.isRegistry &&
+        !isRegistry &&
         !opts?.force &&
         !(lessonsBillable < Number(p.lessonsBillable ?? lessonsBillable))
       ) {
@@ -3920,6 +4000,8 @@ export class PaymentsService {
       p.amountDue = newDue as any;
       p.amountPaid = newAmountPaid as any;
       p.status = this.statusFor(newAmountPaid, newDue);
+      p.isRegistry = isRegistry;
+      p.registryAmount = (noLessons ? 0 : registryAmount) as any;
       p.dueDate = dueDate as any;
       p.hardDueDate = hardDueDate as any;
 
@@ -3995,10 +4077,19 @@ export class PaymentsService {
           status: p.status,
           dueDate: p.dueDate,
           hardDueDate: p.hardDueDate,
+          isRegistry: p.isRegistry,
+          registryAmount: p.registryAmount,
         } as any);
         return true;
       });
-      if (saved && Number(p.amountPaid ?? 0) !== read.paid && p.groupId) {
+      const registryChanged =
+        `${p.isRegistry ? 1 : 0}|${Number(p.registryAmount ?? 0)}` !==
+        read.registry;
+      if (
+        saved &&
+        (Number(p.amountPaid ?? 0) !== read.paid || registryChanged) &&
+        p.groupId
+      ) {
         earningsKeys.add(
           `${p.groupId}|${dayjs(p.forMonth).format('YYYY-MM-01')}`,
         );
@@ -4035,18 +4126,25 @@ export class PaymentsService {
 
   private openPaymentsQuery(maxMonthsBack?: number, includePaid = false) {
     const { windowStart, windowEnd } = this.openPaymentsWindow(maxMonthsBack);
-    return this.paymentRepo
-      .createQueryBuilder('payments')
-      .leftJoinAndSelect('payments.student', 'student')
-      .leftJoinAndSelect('payments.group', 'group')
-      .leftJoinAndSelect('group.schedules', 'schedule')
-      .where(includePaid ? '1=1' : 'payments.status != :paid', {
-        paid: PaymentStatus.PAID,
-      })
-      .andWhere('payments.forMonth BETWEEN :windowStart AND :windowEnd', {
-        windowStart,
-        windowEnd,
-      });
+    return (
+      this.paymentRepo
+        .createQueryBuilder('payments')
+        .leftJoinAndSelect('payments.student', 'student')
+        .leftJoinAndSelect('payments.group', 'group')
+        .leftJoinAndSelect('group.schedules', 'schedule')
+        // Reestr qatorlari 0/0 "paid" bo'lsa ham ochiq hisoblanadi (o'qituvchi
+        // ulushi darslar bilan o'zgaradi).
+        .where(
+          includePaid
+            ? '1=1'
+            : '(payments.status != :paid OR payments.isRegistry = true)',
+          { paid: PaymentStatus.PAID },
+        )
+        .andWhere('payments.forMonth BETWEEN :windowStart AND :windowEnd', {
+          windowStart,
+          windowEnd,
+        })
+    );
   }
 
   /**
@@ -4218,6 +4316,26 @@ export class PaymentsService {
   }
 
   /**
+   * Reestr belgisi yoki filial sozlamasi o'zgardi — o'quvchilarning JORIY oy
+   * qatorlari (PAID ham, chunki 0/0 qator ham reestrga o'tishi mumkin)
+   * majburan qayta hisoblanadi. O'tgan oylar tegilmaydi. O'qituvchi ulushi
+   * `recalcOpenPaymentRows` ichida qayta hisoblanadi.
+   */
+  async recalculateCurrentMonthForRegistry(studentIds: number[]) {
+    if (!studentIds.length) return;
+    for (const id of studentIds) {
+      await this.ensurePaymentsForStudent(id, { onlyCurrentMonth: true });
+    }
+    this.resetBillingCaches();
+    this.joinedAtCache.clear();
+    this.enrollmentsService.clearCache();
+    const payments = await this.openPaymentsQuery(1, true)
+      .andWhere('payments.studentId IN (:...studentIds)', { studentIds })
+      .getMany();
+    await this.recalcOpenPaymentRows(payments, { force: true });
+  }
+
+  /**
    * Davomat o'zgargandan keyin (student, group, oy) qatorini yangilaydi.
    *
    * Sababli dars ham, kelmagan dars ham to'lovni KAMAYTIRMAYDI (Req1) —
@@ -4381,8 +4499,14 @@ export class PaymentsService {
             cursor = cursor.add(1, 'month');
             continue;
           }
-          const { lessonsPlanned, lessonsBillable, lessonsExcused, amountDue } =
-            billing;
+          const {
+            lessonsPlanned,
+            lessonsBillable,
+            lessonsExcused,
+            amountDue,
+            isRegistry,
+            registryAmount,
+          } = billing;
 
           if (!lessonsPlanned) {
             cursor = cursor.add(1, 'month');
@@ -4406,12 +4530,14 @@ export class PaymentsService {
             forMonth: forMonth as any,
             amountDue,
             amountPaid: 0,
-            status: PaymentStatus.UNPAID,
+            status: isRegistry ? PaymentStatus.PAID : PaymentStatus.UNPAID,
             dueDate: dueDate as any,
             hardDueDate: hardDueDate as any,
             lessonsPlanned,
             lessonsBillable,
             lessonsExcused,
+            isRegistry,
+            registryAmount: registryAmount as any,
           });
           existingSet.add(key);
 
@@ -4437,6 +4563,23 @@ export class PaymentsService {
         .values(rows.slice(i, i + 500) as any)
         .orIgnore()
         .execute();
+    }
+    // Reestr qatori o'qituvchiga darhol ulush beradi — pul tushishini kutmaydi.
+    const registryKeys = new Set(
+      rows
+        .filter((r) => r.isRegistry && Number(r.registryAmount ?? 0) > 0)
+        .map((r) => `${r.groupId}|${r.forMonth}`),
+    );
+    if (registryKeys.size) {
+      void (async () => {
+        for (const key of registryKeys) {
+          const [gid, month] = key.split('|');
+          await this.recalcTeacherEarningsForGroupMonth(
+            Number(gid),
+            month,
+          ).catch(() => undefined);
+        }
+      })();
     }
     return createdKeys;
   }
@@ -5192,25 +5335,33 @@ export class PaymentsService {
 
     this.resetBillingCaches();
     this.enrollmentsService.clearCache();
-    const { lessonsPlanned, lessonsBillable, lessonsExcused, amountDue } =
-      await this.computeMonthBilling({
+    const {
+      lessonsPlanned,
+      lessonsBillable,
+      lessonsExcused,
+      amountDue,
+      isRegistry,
+      registryAmount,
+    } = await this.computeMonthBilling({
+      student: payment.student!,
+      group: payment.group!,
+      forMonth,
+      studentActiveEndExclusive: this.resolveActiveEndExclusive({
         student: payment.student!,
         group: payment.group!,
         forMonth,
-        studentActiveEndExclusive: this.resolveActiveEndExclusive({
-          student: payment.student!,
-          group: payment.group!,
-          forMonth,
-          plannedStudyUntilDate: payment.plannedStudyUntilDate,
-        }),
-        manualExcludedAmount: Number(payment.manualExcludedAmount ?? 0),
-      });
+        plannedStudyUntilDate: payment.plannedStudyUntilDate,
+      }),
+      manualExcludedAmount: Number(payment.manualExcludedAmount ?? 0),
+    });
 
     // Update payment fields
     payment.lessonsPlanned = lessonsPlanned;
     payment.lessonsBillable = lessonsBillable;
     payment.lessonsExcused = lessonsExcused;
     payment.amountDue = amountDue as any;
+    payment.isRegistry = isRegistry;
+    payment.registryAmount = registryAmount as any;
 
     // Yangi qarzdan ortiq to'langan pul — qaytariladigan pul (yo'qolmaydi).
     let currentPaid = Number(payment.amountPaid ?? 0);

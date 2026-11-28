@@ -48,6 +48,13 @@ export class Center {
   @Column({ type: 'varchar', length: 64, nullable: true })
   publicIp: string | null;
 
+  /**
+   * Davlat reestri yoqilganmi (joriy holat). Pul hisobi tarixdan —
+   * `center_registry_periods` (oyga bog'langan), bu faqat nusxa.
+   */
+  @Column({ default: false })
+  registryEnabled: boolean;
+
   @ManyToOne(() => Organization, (organization) => organization.centers, {
     onDelete: 'CASCADE',
   })

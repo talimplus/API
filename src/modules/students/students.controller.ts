@@ -13,6 +13,7 @@ import {
 import { StudentsService } from '@/modules/students/students.service';
 import { RolesService } from '@/modules/roles/roles.service';
 import { StudentPersonalFeeService } from '@/modules/students/student-personal-fee.service';
+import { StudentRegistryService } from '@/modules/students/student-registry.service';
 import {
   ClearPersonalFeeDto,
   PreviewClearPersonalFeeDto,
@@ -53,6 +54,7 @@ export class StudentsController {
     private readonly studentService: StudentsService,
     private readonly rolesService: RolesService,
     private readonly personalFeeService: StudentPersonalFeeService,
+    private readonly registryService: StudentRegistryService,
   ) {}
 
   @Get()
@@ -193,12 +195,32 @@ export class StudentsController {
   async create(@Body() dto: CreateStudentDto, @Req() req: any) {
     await assertCanSetPersonalFee(this.rolesService, req.user, dto.monthlyFee);
     await assertCanSetGroupFees(this.rolesService, req.user, dto.groupFees);
-    return this.studentService.create(
+    const isAdmin =
+      req.user.role === UserRole.ADMIN ||
+      req.user.role === UserRole.SUPER_ADMIN;
+    const isRegistry = dto.isRegistry;
+    await this.registryService.assertCanSet(
+      req.user,
+      isAdmin ? (dto.centerId ?? req.user.centerId) : req.user.centerId,
+      isRegistry,
+    );
+    delete dto.isRegistry;
+    const created: any = await this.studentService.create(
       dto,
       req.user.centerId,
       req.user.organizationId,
       req.user.role,
     );
+    if (isRegistry && created?.id) {
+      const registry = await this.registryService.apply(
+        created.id,
+        true,
+        req.user?.userId ?? null,
+      );
+      created.isRegistry = true;
+      created.registry = registry;
+    }
+    return created;
   }
 
   // MUHIM: `:id` li POST yo'llaridan OLDIN turishi kerak, aks holda
@@ -406,12 +428,41 @@ export class StudentsController {
         ),
       );
     }
-    return this.studentService.update(
+    const isRegistry = dto.isRegistry;
+    delete dto.isRegistry;
+    let registryCurrent: {
+      isRegistry: boolean;
+      centerId: number | null;
+    } | null = null;
+    if (isRegistry !== undefined) {
+      // Tashkilot chegarasi — `findById` (boshqa tashkilot o'quvchisi 404).
+      await this.studentService.findById(req.user.organizationId, id);
+      registryCurrent = await this.registryService.currentFlag(id);
+      await this.registryService.assertCanSet(
+        req.user,
+        registryCurrent.centerId,
+        isRegistry,
+        registryCurrent.isRegistry,
+      );
+    }
+    const updated: any = await this.studentService.update(
       req.user.organizationId,
       id,
       dto,
       req.user?.userId ?? null,
     );
+    if (registryCurrent && isRegistry !== registryCurrent.isRegistry) {
+      const registry = await this.registryService.apply(
+        id,
+        isRegistry,
+        req.user?.userId ?? null,
+      );
+      if (updated && typeof updated === 'object') {
+        updated.isRegistry = isRegistry;
+        updated.registry = registry;
+      }
+    }
+    return updated;
   }
 
   @Get(':id/discount-periods')

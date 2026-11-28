@@ -17,6 +17,7 @@ import { StudentBaseDiscountModule } from '@/modules/students/student-base-disco
 import { EnrollmentsModule } from '@/modules/enrollments/enrollments.module';
 import { StudentHistoryModule } from '@/modules/student-history/student-history.module';
 import { TelegramModule } from '@/modules/telegram/telegram.module';
+import { RegistryPeriodsModule } from '@/modules/registry/registry-periods.module';
 
 @Module({
   imports: [
@@ -35,6 +36,7 @@ import { TelegramModule } from '@/modules/telegram/telegram.module';
     EnrollmentsModule,
     TelegramModule,
     StudentHistoryModule,
+    RegistryPeriodsModule,
     forwardRef(() => StudentsModule),
     forwardRef(() => TeacherEarningsModule),
   ],

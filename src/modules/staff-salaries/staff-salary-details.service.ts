@@ -140,6 +140,8 @@ export class StaffSalaryDetailsService {
       paid: number;
       pending: number;
       unpaid: number;
+      /** Davlat reestri o'quvchilari uchun (o'quvchi to'lamaydi, ulush allaqachon hisoblangan). */
+      registry: number;
       factor: number;
     }[] = [];
     if (isTeacher) {
@@ -151,6 +153,7 @@ export class StaffSalaryDetailsService {
                     COUNT(DISTINCT p."studentId")::int AS "students",
                     COALESCE(SUM(p."amountDue"), 0) AS "due",
                     COALESCE(SUM(p."amountPaid"), 0) AS "paid",
+                    COALESCE(SUM(p."registryAmount"), 0) AS "registry",
                     COALESCE(SUM(pr."pending"), 0) AS "pending",
                     COALESCE(SUM(GREATEST(0, p."amountDue" - p."amountPaid" - COALESCE(pr."pending", 0))), 0) AS "unpaid"
                FROM "groups" g
@@ -176,11 +179,12 @@ export class StaffSalaryDetailsService {
           paid: part(r.paid),
           pending: part(r.pending),
           unpaid: part(r.unpaid),
+          registry: part(r.registry),
           factor: round2(factor),
         });
       }
     }
-    const total = (k: 'due' | 'paid' | 'pending' | 'unpaid') =>
+    const total = (k: 'due' | 'paid' | 'pending' | 'unpaid' | 'registry') =>
       round2(groups.reduce((sum, g) => sum + g[k], 0));
     const share = (v: number) => round2((v * percent) / 100);
     const totals = {
@@ -188,11 +192,13 @@ export class StaffSalaryDetailsService {
       paid: total('paid'),
       pending: total('pending'),
       unpaid: total('unpaid'),
+      registry: total('registry'),
     };
     const shares = {
       paid: share(totals.paid),
       pending: share(totals.pending),
       unpaid: share(totals.unpaid),
+      registry: share(totals.registry),
     };
     const [adv] = await this.dataSource.query(
       `SELECT COALESCE(SUM("amount"), 0) AS "sum" FROM "staff_deductions"
@@ -278,6 +284,12 @@ export class StaffSalaryDetailsService {
       );
       const percent = Number(pay.commissionPercentage ?? 0);
       const byGroup = await this.earnings.commissionBaseByGroup(userId, month);
+      // Shundan davlat reestri qismi (o'quvchidan emas, davlat to'laydi).
+      const registryByGroup = await this.earnings.commissionBaseByGroup(
+        userId,
+        month,
+        'registry',
+      );
       const names: { id: number; name: string }[] = byGroup.size
         ? await this.dataSource.query(
             `SELECT "id", "name" FROM "groups" WHERE "id" = ANY($1)`,
@@ -289,6 +301,7 @@ export class StaffSalaryDetailsService {
         groupId,
         groupName: nameOf.get(groupId) ?? `#${groupId}`,
         paid: round2(paid),
+        registry: round2(registryByGroup.get(groupId) ?? 0),
         share: round2((paid * percent) / 100),
       }));
       fixedSalary = Number(earning?.baseSalarySnapshot ?? 0);

@@ -101,6 +101,13 @@ export class Student {
   @Column({ type: 'smallint', default: 0 })
   freeMonths: number;
 
+  /**
+   * Davlat reestrida (admin oxirgi kiritgan belgi — forma/ro'yxat uchun).
+   * Pul hisobi tarixdan: `student_registry_periods` + filial sozlamasi.
+   */
+  @Column({ default: false })
+  isRegistry: boolean;
+
   @Column({ type: 'enum', enum: StudentStatus, default: StudentStatus.NEW })
   status: StudentStatus;
 

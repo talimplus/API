@@ -92,6 +92,7 @@ const SEGMENT_MODULE: Record<string, AuditModule> = {
   subscriptions: AuditModule.SUBSCRIPTIONS,
   referrals: AuditModule.REFERRALS,
   telegram: AuditModule.TELEGRAM,
+  registry: AuditModule.REGISTRY,
 };
 
 /**

@@ -218,6 +218,8 @@ export class TeacherEarningsService {
   async commissionBaseByGroup(
     teacherId: number,
     month: string, // YYYY-MM-01
+    /** `registry` — faqat davlat reestri qismi (batafsil hisobda alohida ko'rsatiladi). */
+    source: 'all' | 'registry' = 'all',
   ): Promise<Map<number, number>> {
     const manager = this.paymentRepo.manager;
     const result = new Map<number, number>();
@@ -248,7 +250,7 @@ export class TeacherEarningsService {
         if (Number(row?.teacherId) === teacherId) {
           add(
             Number(groupId),
-            await this.sumPaidForGroupMonth(Number(groupId), month),
+            await this.sumPaidForGroupMonth(Number(groupId), month, source),
           );
         }
         continue;
@@ -259,7 +261,7 @@ export class TeacherEarningsService {
       if (owners.size === 1) {
         add(
           Number(groupId),
-          await this.sumPaidForGroupMonth(Number(groupId), month),
+          await this.sumPaidForGroupMonth(Number(groupId), month, source),
         );
         continue;
       }
@@ -272,6 +274,7 @@ export class TeacherEarningsService {
           teacherId,
           resolver,
           monthDays,
+          source,
         ),
       );
     }
@@ -320,16 +323,23 @@ export class TeacherEarningsService {
   private async sumPaidForGroupMonth(
     groupId: number,
     month: string,
+    source: 'all' | 'registry' = 'all',
   ): Promise<number> {
+    // Reestr qatori: o'quvchidan pul yo'q, foiz `registryAmount` dan (davlat to'laydi).
     const raw = await this.paymentRepo
       .createQueryBuilder('p')
-      .select('COALESCE(SUM(p.amountPaid), 0)', 'sum')
+      .select(
+        source === 'registry'
+          ? 'COALESCE(SUM(p.registryAmount), 0)'
+          : 'COALESCE(SUM(p.amountPaid + p.registryAmount), 0)',
+        'sum',
+      )
       .where('p.groupId = :groupId', { groupId })
       .andWhere('p.forMonth = :forMonth', { forMonth: month })
       .andWhere('p.status IN (:...statuses)', {
         statuses: [PaymentStatus.PAID, PaymentStatus.PARTIAL],
       })
-      .andWhere('p.amountPaid > 0')
+      .andWhere('(p.amountPaid > 0 OR p.registryAmount > 0)')
       .getRawOne<{ sum: string }>();
     return Number(raw?.sum ?? 0);
   }
@@ -341,8 +351,8 @@ export class TeacherEarningsService {
     teacherId: number,
     teacherAt: (date: string) => number | null,
     monthDays: string[],
+    source: 'all' | 'registry' = 'all',
   ): Promise<number> {
-    const manager = this.paymentRepo.manager;
     const payments = await this.paymentRepo
       .createQueryBuilder('p')
       .where('p.groupId = :groupId', { groupId })
@@ -350,10 +360,38 @@ export class TeacherEarningsService {
       .andWhere('p.status IN (:...statuses)', {
         statuses: [PaymentStatus.PAID, PaymentStatus.PARTIAL],
       })
-      .andWhere('p.amountPaid > 0')
+      .andWhere('(p.amountPaid > 0 OR p.registryAmount > 0)')
       .getMany();
     if (!payments.length) return 0;
 
+    const fractions = await this.lessonFractions(
+      groupId,
+      payments.map((p) => p.studentId),
+      teacherAt,
+      monthDays,
+    );
+    let sum = 0;
+    payments.forEach((p, i) => {
+      const amount =
+        (source === 'registry' ? 0 : Number(p.amountPaid ?? 0)) +
+        Number(p.registryAmount ?? 0);
+      sum += amount * (fractions[i].get(teacherId) ?? 0);
+    });
+    return sum;
+  }
+
+  /**
+   * Har bir o'quvchining shu oydagi darslari (a'zolik oynasi bilan) qaysi
+   * o'qituvchiga qancha ulushda tegishli: `[{teacherId → 0..1}]` (kirish
+   * tartibida). Dars topilmasa — kalendar kunlari bo'yicha.
+   */
+  private async lessonFractions(
+    groupId: number,
+    studentIds: number[],
+    teacherAt: (date: string) => number | null,
+    monthDays: string[],
+  ): Promise<Map<number, number>[]> {
+    const manager = this.paymentRepo.manager;
     const group = await manager.getRepository(Group).findOne({
       where: { id: groupId },
       relations: ['schedules', 'schedulePeriods', 'pauses'],
@@ -382,11 +420,13 @@ export class TeacherEarningsService {
       studentId: number;
       joinedAt: Date | string;
       leftAt: Date | string | null;
-    }[] = await manager.query(
-      `SELECT "studentId", "joinedAt", "leftAt" FROM "student_group_enrollments"
-        WHERE "groupId" = $1 AND "studentId" = ANY($2)`,
-      [groupId, payments.map((p) => p.studentId)],
-    );
+    }[] = studentIds.length
+      ? await manager.query(
+          `SELECT "studentId", "joinedAt", "leftAt" FROM "student_group_enrollments"
+            WHERE "groupId" = $1 AND "studentId" = ANY($2)`,
+          [groupId, studentIds],
+        )
+      : [];
     const windowsByStudent = new Map<
       number,
       { joinedAt: string; leftAt: string | null }[]
@@ -400,9 +440,8 @@ export class TeacherEarningsService {
       windowsByStudent.set(Number(w.studentId), list);
     }
 
-    let sum = 0;
-    for (const p of payments) {
-      const windows = windowsByStudent.get(p.studentId) ?? [];
+    return studentIds.map((studentId) => {
+      const windows = windowsByStudent.get(studentId) ?? [];
       let dates = windows.length
         ? lessonDates.filter((d) =>
             windows.some((w) => w.joinedAt <= d && (!w.leftAt || d < w.leftAt)),
@@ -410,10 +449,45 @@ export class TeacherEarningsService {
         : lessonDates;
       // Dars topilmasa (jadval yo'q va h.k.) — kalendar kunlari bo'yicha.
       if (!dates.length) dates = monthDays;
-      const mine = dates.filter((d) => teacherAt(d) === teacherId).length;
-      sum += Number(p.amountPaid ?? 0) * (mine / dates.length);
+      const out = new Map<number, number>();
+      for (const d of dates) {
+        const t = teacherAt(d);
+        if (t) out.set(t, (out.get(t) ?? 0) + 1 / dates.length);
+      }
+      return out;
+    });
+  }
+
+  /**
+   * Reestr sahifasi uchun: guruhning shu oydagi qatorlari o'qituvchilar
+   * orasida qanday bo'linadi (`[{teacherId → ulush 0..1}]`, kirish tartibida).
+   * Komissiya bilan bir xil qoida: butun oy bitta o'qituvchida bo'lsa — 1,
+   * oy o'rtasida almashgan bo'lsa — o'quvchi darslari bo'yicha.
+   */
+  async teacherFractionsForRows(
+    groupId: number,
+    month: string, // YYYY-MM-01
+    studentIds: number[],
+  ): Promise<Map<number, number>[]> {
+    const resolver = await this.loadTeacherResolver(groupId);
+    if (!resolver) {
+      const [row] = await this.paymentRepo.manager.query(
+        `SELECT "teacherId" FROM "groups" WHERE "id" = $1`,
+        [groupId],
+      );
+      const t = row?.teacherId ? Number(row.teacherId) : null;
+      return studentIds.map(() => new Map(t ? [[t, 1]] : []));
     }
-    return sum;
+    const monthStart = dayjs(month).startOf('month');
+    const monthDays = Array.from({ length: monthStart.daysInMonth() }, (_, i) =>
+      monthStart.add(i, 'day').format('YYYY-MM-DD'),
+    );
+    const owners = new Set(monthDays.map((d) => resolver(d)));
+    if (owners.size === 1) {
+      const t = [...owners][0];
+      return studentIds.map(() => new Map(t ? [[t, 1]] : []));
+    }
+    return this.lessonFractions(groupId, studentIds, resolver, monthDays);
   }
 
   /**

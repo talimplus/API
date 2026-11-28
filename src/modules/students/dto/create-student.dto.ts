@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsNotEmpty,
   IsNumber,
   IsOptional,
@@ -207,6 +208,19 @@ export class CreateStudentDto {
   @Min(0)
   @Max(12)
   freeMonths?: number;
+
+  @ApiProperty({
+    example: false,
+    required: false,
+    description:
+      "Davlat reestrida: o'quvchidan oylik to'lov olinmaydi, o'qituvchi guruh narxidan foizini oladi. " +
+      "Faqat filialda reestr yoqilgan bo'lsa (`centers.registryEnabled`) va `students.registry` ruxsati bilan. " +
+      "Qo'yilsa shu oydan (shu oy pul olingan bo'lsa — keyingi oydan), olinsa shu oydan. " +
+      'Javobda `registry: { effectiveFrom, deferred }`.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  isRegistry?: boolean;
 
   @ApiProperty({
     required: false,

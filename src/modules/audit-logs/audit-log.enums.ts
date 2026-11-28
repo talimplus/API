@@ -39,5 +39,6 @@ export enum AuditModule {
   SUBSCRIPTIONS = 'subscriptions',
   REFERRALS = 'referrals',
   TELEGRAM = 'telegram',
+  REGISTRY = 'registry',
   OTHER = 'other',
 }
