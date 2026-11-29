@@ -20,6 +20,7 @@ import {
 } from '@/modules/payments/entities/payment.entity';
 import { dayjs } from '@/shared/utils/dayjs';
 import { StaffSalary } from '@/modules/staff-salaries/entities/staff-salary.entity';
+import { StaffSalaryStatus } from '@/modules/staff-salaries/enums/staff-salary-status.enum';
 import { Group } from '@/modules/groups/entities/groups.entity';
 import { UserPayService } from '@/modules/users/user-pay.service';
 import { GroupTeacherPeriod } from '@/modules/groups/entities/group-teacher-period.entity';
@@ -539,10 +540,33 @@ export class TeacherEarningsService {
       Math.max(0, grossPaid * (commissionPct / 100)),
     );
 
-    const paidOut = await this.isSalaryPaidOut(teacherId, month);
+    let paidOut = await this.isSalaryPaidOut(teacherId, month);
 
-    // Oylik berib bo'lingan oy o'zgarmaydi. Kech tushgan pul ulushi — shu oydan
-    // allaqachon hisoblangan (snapshot + avvalgi carryover'lar) summadan ortig'i.
+    // Kech tushgan pul O'Z OYIGA (2026-11-29, markaz egasi): oylik berib
+    // bo'lingan oy uchun keyin pul kelsa (chek tasdiqlandi, qarz to'landi) —
+    // ulushi keyingi oyga carryover bo'lib emas, shu oy oyligiga qo'shiladi va
+    // "beriladigan qoldiq" bo'lib ko'rinadi (holat yana "qisman"). Kamaysa —
+    // berilgan oylik tegilmaydi (pastdagi muzlatilgan yo'l, farq yo'q).
+    if (paidOut && existing) {
+      const [{ sum: carriedSum } = { sum: 0 }] =
+        await this.carryRepo.manager.query(
+          `SELECT COALESCE(SUM("amount"), 0) AS "sum" FROM "teacher_commission_carryovers"
+          WHERE "teacherId" = $1 AND "sourceForMonth" = $2`,
+          [teacherId, month],
+        );
+      const counted =
+        Number(existing.commissionAmount ?? 0) + Number(carriedSum ?? 0);
+      if (this.round2(grossCommission - counted) > 0) {
+        await this.staffSalaryRepo.update(
+          { userId: teacherId, forMonth: month as any },
+          { status: StaffSalaryStatus.PARTIAL, paidAt: null as any },
+        );
+        paidOut = false;
+      }
+    }
+
+    // Oylik berib bo'lingan oy o'zgarmaydi (faqat yuqoridagi oshish holatidan
+    // tashqari). Eski ma'lumot uchun saqlangan yo'l: farq bo'lsa carryover.
     if (paidOut && existing) {
       // "Hisoblangan" summani o'qish va farqni yozish bitta qulf ostida:
       // bir vaqtda ikki qayta hisoblash (masalan chek tasdig'i + ro'yxat) bir

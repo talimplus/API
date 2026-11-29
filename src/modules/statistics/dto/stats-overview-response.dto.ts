@@ -11,6 +11,12 @@ class MethodAmountDto extends AmountCountDto {
 
 class IncomeDto extends AmountCountDto {
   @ApiProperty({ type: [MethodAmountDto] }) byMethod: MethodAmountDto[];
+  @ApiProperty({
+    description:
+      "Shundan o'z oyidan boshqa oyda tushgani (oktabr puli noyabrda / oldindan to'lov)",
+  })
+  otherMonthAmount: number;
+  @ApiProperty() otherMonthCount: number;
 }
 
 class SalariesDto extends AmountCountDto {

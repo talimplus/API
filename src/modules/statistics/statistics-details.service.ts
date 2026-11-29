@@ -4,7 +4,9 @@ import { DataSource } from 'typeorm';
 import {
   CENTER_SCOPE,
   EXPENSE_DAY,
+  INCOME_DAY,
   RECEIPT_DAY,
+  RECEIPT_OTHER_MONTH,
   ROW_PENDING,
   digitsArg,
   num,
@@ -83,7 +85,12 @@ export class StatisticsDetailsService {
     };
   }
 
-  /** Kassaga tushgan pul — cheklar (ko'chirilgan pul emas). */
+  /**
+   * Kirim — cheklar (ko'chirilgan pul emas), **to'lov oyi** bo'yicha
+   * (`INCOME_DAY`): oktabr puli noyabrda olinsa ham oktabr oralig'ida chiqadi.
+   * `date` — pul haqiqatan tushgan kun, `otherMonth` — o'z oyidan boshqa oyda
+   * tushgan; `summary.byReceivedMonth` — qaysi oyda qancha tushgani.
+   */
   async income(
     org: number,
     reqCenter: number | undefined,
@@ -97,36 +104,48 @@ export class StatisticsDetailsService {
     const status = q.status ?? StatsIncomeStatus.CONFIRMED;
     if (!Object.values(StatsIncomeStatus).includes(status))
       throw new BadRequestException('status');
-    const rows = await this.ds.query(
-      `SELECT r.id, TO_CHAR(${RECEIPT_DAY}, 'YYYY-MM-DD') AS date, r.amount, r."paymentMethod" AS method,
-              r.status, r."invoiceNo", s.id AS "studentId", s."firstName", s."lastName", s.phone,
-              g.id AS "groupId", g.name AS "groupName", TO_CHAR(p."forMonth", 'YYYY-MM') AS "forMonth",
-              NULLIF(TRIM(CONCAT_WS(' ', u."firstName", u."lastName")), '') AS "receivedBy",
-              COUNT(*) OVER()::int AS total, SUM(r.amount) OVER() AS "sumAmount"
-         FROM payment_receipts r
+    const where = `${CENTER_SCOPE} AND r."transferFromPaymentId" IS NULL AND r.status = $5
+          AND ${INCOME_DAY} >= $3::date AND ${INCOME_DAY} < $4::date
+          AND ${STUDENT_SEARCH(6)}`;
+    const from = `FROM payment_receipts r
          JOIN payments p ON p.id = r."paymentId"
          JOIN students s ON s.id = p."studentId"
-         JOIN centers c ON c.id = s."centerId"
+         JOIN centers c ON c.id = s."centerId"`;
+    const params = [
+      org,
+      centerId,
+      range.fromDate,
+      range.toExclusive,
+      status,
+      searchArg(q.search),
+      digitsArg(q.search),
+    ];
+    const [rows, months] = await Promise.all([
+      this.ds.query(
+        `SELECT r.id, TO_CHAR(${RECEIPT_DAY}, 'YYYY-MM-DD') AS date, r.amount, r."paymentMethod" AS method,
+              r.status, r."invoiceNo", s.id AS "studentId", s."firstName", s."lastName", s.phone,
+              g.id AS "groupId", g.name AS "groupName", TO_CHAR(p."forMonth", 'YYYY-MM') AS "forMonth",
+              ${RECEIPT_OTHER_MONTH} AS "otherMonth",
+              NULLIF(TRIM(CONCAT_WS(' ', u."firstName", u."lastName")), '') AS "receivedBy",
+              COUNT(*) OVER()::int AS total, SUM(r.amount) OVER() AS "sumAmount"
+         ${from}
          LEFT JOIN groups g ON g.id = p."groupId"
          LEFT JOIN users u ON u.id = r."receivedById"
-        WHERE ${CENTER_SCOPE} AND r."transferFromPaymentId" IS NULL AND r.status = $5
-          AND ${RECEIPT_DAY} >= $3::date AND ${RECEIPT_DAY} < $4::date
-          AND ${STUDENT_SEARCH(6)}
+        WHERE ${where}
         ORDER BY ${RECEIPT_DAY} DESC, r.id DESC
         LIMIT $8 OFFSET $9`,
-      [
-        org,
-        centerId,
-        range.fromDate,
-        range.toExclusive,
-        status,
-        searchArg(q.search),
-        digitsArg(q.search),
-        perPage,
-        offset,
-      ],
-    );
-    return this.wrap(
+        [...params, perPage, offset],
+      ),
+      this.ds.query(
+        `SELECT TO_CHAR(date_trunc('month', ${RECEIPT_DAY}), 'YYYY-MM') AS month,
+                COUNT(*)::int AS count, COALESCE(SUM(r.amount), 0) AS amount
+         ${from}
+        WHERE ${where}
+        GROUP BY 1 ORDER BY 1`,
+        params,
+      ),
+    ]);
+    const res = this.wrap(
       rows,
       page,
       perPage,
@@ -143,10 +162,22 @@ export class StatisticsDetailsService {
         groupId: r.groupId,
         groupName: r.groupName,
         forMonth: r.forMonth,
+        otherMonth: !!r.otherMonth,
         receivedBy: r.receivedBy,
       }),
       range,
     );
+    return {
+      ...res,
+      summary: {
+        ...res.summary,
+        byReceivedMonth: months.map((m: any) => ({
+          month: m.month,
+          count: num(m.count),
+          amount: num(m.amount),
+        })),
+      },
+    };
   }
 
   async expenses(

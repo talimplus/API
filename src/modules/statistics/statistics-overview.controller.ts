@@ -32,7 +32,8 @@ export class StatisticsOverviewController {
   @ApiOperation({
     summary: "Statistika (kun oralig'i)",
     description:
-      'Kassa (kirim, qaytarilgan, xarajat, oylik/avans — pul haqiqatan qaysi kunda harakatlangan) + ' +
+      "Kirim — TO'LOV OYI bo'yicha (o'z oyida tushsa — tushgan kun, boshqa oyda tushsa — o'sha oyning 1-sanasi; " +
+      '`income.otherMonthAmount` — shundan boshqa oyda tushgani). Qaytarilgan, xarajat, oylik/avans — pul harakatlangan kun. ' +
       "oraliq tegadigan oylar bo'yicha o'quvchi to'lovlari va qarz + o'quvchilar soni.",
   })
   @ApiResponse({ type: StatsOverviewResponseDto })
@@ -61,8 +62,11 @@ export class StatisticsOverviewController {
   @Get('details/income')
   @RequirePermissions('statistics.view')
   @ApiOperation({
-    summary: "Kassaga tushgan pul — cheklar ro'yxati",
-    description: PAGED,
+    summary: "Kirim — cheklar ro'yxati (to'lov oyi bo'yicha)",
+    description:
+      PAGED +
+      " `date` — pul haqiqatan tushgan kun, `otherMonth` — o'z oyidan boshqa oyda tushgan; " +
+      '`summary.byReceivedMonth` — qaysi oyda qancha tushgani.',
   })
   income(@Req() req: any, @Query() q: StatsIncomeQueryDto) {
     return this.detailsService.income(

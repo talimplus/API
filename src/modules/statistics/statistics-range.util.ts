@@ -85,6 +85,20 @@ export const CENTER_SCOPE = `c."organizationId" = $1 AND ($2::int IS NULL OR c.i
 export const RECEIPT_DAY = `COALESCE(r."paidAt", COALESCE(r."receivedAt", r."createdAt")::date)`;
 
 /**
+ * Kirim qaysi kunga yoziladi (2026-11-29, markaz egasi): pul **to'lov oyiga**.
+ * O'z oyi ichida tushgan bo'lsa — tushgan kun; boshqa oyda tushgan bo'lsa
+ * (oktabr puli noyabrda, yoki oldindan to'lov) — o'sha oyning 1-sanasi
+ * (`EXPENSE_DAY` bilan bir xil qoida). Shunda oktabr puli qachon olinmasin
+ * oktabr kirimida turadi. Kassaga haqiqatan tushgan kun — `RECEIPT_DAY`.
+ * `r` — payment_receipts, `p` — payments aliasi.
+ */
+export const INCOME_DAY = `(CASE WHEN date_trunc('month', ${RECEIPT_DAY})::date = p."forMonth"
+  THEN ${RECEIPT_DAY} ELSE p."forMonth" END)`;
+
+/** Chek o'z oyidan boshqa oyda tushganmi (kech yoki oldindan to'lov). */
+export const RECEIPT_OTHER_MONTH = `(date_trunc('month', ${RECEIPT_DAY})::date <> p."forMonth")`;
+
+/**
  * Xarajat kuni. Xarajat oyga yoziladi (`forMonth`); o'sha oyning ichida
  * kiritilgan bo'lsa — kiritilgan kun, boshqa oy uchun (orqaga/oldinga)
  * kiritilgan bo'lsa — o'sha oyning 1-sanasi. Shunda oy bo'yicha jami eski

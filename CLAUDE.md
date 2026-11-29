@@ -110,7 +110,7 @@ Yangi servis metodi yozayotganda `organizationId` parametri **majburiy**.
 | `referrals` | `/referrals` | do'st taklif qilish chegirmasi |
 | `syllabus` | `/syllabuses`, `/groups/:id/plan`, `/teachers/me` | kurs rejasi, AI yordamchi (OpenAI), o'qituvchining bugungi darslari |
 | `telegram` | `/telegram` | **ota-onalar boti** — QR ulanish, to'lov/davomat/qarz xabarlari |
-| `statistics` | `/statistics/dashboard`, `/statistics/overview`, `/statistics/trend`, `/statistics/details/:kind`, `/teachers/me/dashboard` | dashboard ko'rsatkichlari. **Kun oralig'idagi statistika** (2026-11-16, `StatisticsOverviewService` + `StatisticsDetailsService`, `statistics-range.util.ts`): `fromDate/toDate` (YYYY-MM-DD, inclusive, default joriy oy). Kassa — pul haqiqatan qaysi kunda harakatlangan: tasdiqlangan cheklar `COALESCE(paidAt, receivedAt, createdAt)` kuni (ko'chirilgan chek emas), `refundedAt`, xarajat (`forMonth` oyi ichida kiritilgan bo'lsa — `createdAt` kuni, aks holda oyning 1-sanasi), `staff_salary_payments.paidAt` + avans `createdAt`; `balance = kirim − qaytarilgan − xarajat − oylik`. O'quvchi to'lovlari/qarz — oraliq **tegadigan oylar** bo'yicha. `details/{income,expenses,salaries,students,debts}` — blok ortidagi qatorlar (`summary` blok raqamiga teng). `trend?months=6|12` — sahifa davriga bog'liq emas. Eski `/statistics/dashboard` (oy bo'yicha) eski front uchun saqlangan; **o'qituvchi dashboardi** (`TeacherDashboardService`, `teacher.dashboard`): o'z guruhlari bo'yicha oy to'lovlari, qarz, davomat, 6 oylik trend, qarzdorlar; `groups[].students` — guruhning shu oydagi BARCHA o'quvchilari (a'zolik oynasi / shu oy qatori / eski qarz) holati va summalari bilan. O'qituvchi doim o'zini ko'radi, boshqa rol `teacherId` bilan |
+| `statistics` | `/statistics/dashboard`, `/statistics/overview`, `/statistics/trend`, `/statistics/details/:kind`, `/teachers/me/dashboard` | dashboard ko'rsatkichlari. **Kun oralig'idagi statistika** (2026-11-16, `StatisticsOverviewService` + `StatisticsDetailsService`, `statistics-range.util.ts`): `fromDate/toDate` (YYYY-MM-DD, inclusive, default joriy oy). **Kirim — to'lov oyiga** (2026-11-29, `INCOME_DAY`): chek o'z oyi ichida tushgan bo'lsa — `COALESCE(paidAt, receivedAt, createdAt)` kuni, boshqa oyda (kech/oldindan) — o'sha oyning 1-sanasi; `income.otherMonthAmount/Count`, details'da `otherMonth` va `summary.byReceivedMonth` (qaysi oyda qancha tushgan), trend ham shunday (ko'chirilgan chek emas). Qolgan kassa — pul harakatlangan kun: `refundedAt`, xarajat (`forMonth` oyi ichida kiritilgan bo'lsa — `createdAt` kuni, aks holda oyning 1-sanasi), `staff_salary_payments.paidAt` + avans `createdAt`; `balance = kirim − qaytarilgan − xarajat − oylik`. O'quvchi to'lovlari/qarz — oraliq **tegadigan oylar** bo'yicha. `details/{income,expenses,salaries,students,debts}` — blok ortidagi qatorlar (`summary` blok raqamiga teng). `trend?months=6|12` — sahifa davriga bog'liq emas. Eski `/statistics/dashboard` (oy bo'yicha) eski front uchun saqlangan; **o'qituvchi dashboardi** (`TeacherDashboardService`, `teacher.dashboard`): o'z guruhlari bo'yicha oy to'lovlari, qarz, davomat, 6 oylik trend, qarzdorlar; `groups[].students` — guruhning shu oydagi BARCHA o'quvchilari (a'zolik oynasi / shu oy qatori / eski qarz) holati va summalari bilan. O'qituvchi doim o'zini ko'radi, boshqa rol `teacherId` bilan |
 | `audit-logs` | `/audit-logs` | **harakatlar jurnali** — global interceptor, har bir o'zgartiruvchi so'rov (6.12) |
 | `registry` | `/registry` | **davlat reestri** — filial sozlamasi, davlat puli, oyma-oy hisob (6.13). Tarix — alohida `RegistryPeriodsModule` (billing ham shuni o'qiydi) |
 | `student-history` | `/students/:id/timeline` | **o'quvchi tarixi** (timeline) + `student_events` jurnali (6.5.3) |
@@ -448,12 +448,17 @@ iyun oyligi iyunda turadi, pul iyulda berilsa ham. Ilgari bu to'lov oyi edi (iyu
 - **Har to'lovda qayta hisoblanadi** (`triggerTeacherEarningsRecalcForPayment`, fire-and-forget).
   Joriy oy o'quvchilar to'lagan sari o'sib boradi; kelajak oyga oldindan to'lov o'sha oy
   ochilganda hisoblanadi.
-- **Oylik berilgan (PAID) oy muzlatiladi.** Keyin shu oy uchun o'quvchi pul olib kelsa,
-  ulushi `teacher_commission_carryovers` ga yoziladi (`sourceForMonth` = o'quvchi to'lagan oy)
-  va **keyingi to'lanmagan oyga** qo'shiladi (`appliedForMonth`, joriy oydan oshmaydi).
-  Hisoblangan-bo'lgan summa = snapshot komissiyasi + shu oydan chiqqan carryover'lar,
-  shuning uchun bitta pul ikki marta sanalmaydi. Qayta hisoblashda (`force`) allaqachon
-  qo'llangan carryover'lar saqlanadi.
+- **Kech tushgan pul O'Z OYIGA** (2026-11-29, markaz egasi): oylik berib bo'lingan oy uchun
+  keyin pul kelsa (qarz to'landi, chek tasdiqlandi) — ulushi **o'sha oy** oyligiga qo'shiladi:
+  `calculateTeacherEarningsForMonth` farq > 0 bo'lsa oylik qatorini `partial` qilib ochadi va
+  oddiy (ochiq oy) yo'ldan hisoblaydi → `baseSalary` oshadi, farq "beriladigan qoldiq" bo'lib
+  o'sha oy tabida ko'rinadi, admin uni berib yopadi. Kamaysa — berilgan oylik **tegilmaydi**
+  (muzlagan holicha). Ssenariy (lokal, API): sentabr oyligi 1 764 000 berilgan, sentabr qarzi
+  370 000 noyabrda to'landi → sentabr 1 949 000, `partial`, qoldiq 185 000, carryover yo'q.
+- Eski carryover'lar (`teacher_commission_carryovers`, ilgari muzlagan oydan keyingi
+  to'lanmagan oyga o'tkazilgan) saqlanadi va o'sha qoida bilan o'qiladi; yangi carryover endi
+  yozilmaydi. Hisoblangan-bo'lgan summa =
+  snapshot komissiyasi + shu oydan chiqqan carryover'lar — bitta pul ikki marta sanalmaydi.
 - **"Muzlatilgan" = `isSalaryFrozen`** (`salary-math.ts`, 2026-11-27): o'tgan oy + `paid` +
   haqiqiy pul berilgan (`paidAmount > 0`) — yoki pul ham ushlanma ham yo'q (eski import).
   **Avans bilan yopilgan oylik muzlamaydi**, joriy oy ham: yangi chek shu oyga qo'shiladi,

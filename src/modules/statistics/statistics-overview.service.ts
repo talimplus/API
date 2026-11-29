@@ -5,7 +5,8 @@ import { dayjs } from '@/shared/utils/dayjs';
 import {
   CENTER_SCOPE,
   EXPENSE_DAY,
-  RECEIPT_DAY,
+  INCOME_DAY,
+  RECEIPT_OTHER_MONTH,
   ROW_PENDING,
   STATS_TIMEZONE,
   num,
@@ -24,8 +25,9 @@ interface RangeQuery {
  * bo'yicha ishlaydi va saqlanadi (eski front); bu servis yangi sahifa uchun.
  *
  * Ikki xil hisob bor va ular aralashtirilmaydi:
- * - **Kassa** (kirim/chiqim) — pul haqiqatan qaysi KUN tushgan/chiqqan:
- *   cheklar, qaytarilgan pul, xarajatlar, oylik va avanslar.
+ * - **Kassa** (kirim/chiqim) — pul qaysi KUN tushgan/chiqqan: qaytarilgan
+ *   pul, xarajatlar, oylik va avanslar. Kirim (cheklar) esa **to'lov oyiga**
+ *   yoziladi (`INCOME_DAY`): oktabr puli noyabrda olinsa ham oktabr kirimi.
  * - **Oylik to'lovlar** (o'quvchilar qancha to'lashi kerak edi / qarz) —
  *   to'lovlar oyga bog'langan, shuning uchun oraliq TEGADIGAN oylar olinadi.
  */
@@ -57,7 +59,9 @@ export class StatisticsOverviewService {
       await Promise.all([
         this.ds.query(
           `SELECT COALESCE(r."paymentMethod"::text, 'unknown') AS method, r.status::text AS status,
-                COUNT(*)::int AS count, COALESCE(SUM(r.amount), 0) AS amount
+                COUNT(*)::int AS count, COALESCE(SUM(r.amount), 0) AS amount,
+                COUNT(*) FILTER (WHERE ${RECEIPT_OTHER_MONTH})::int AS "otherCount",
+                COALESCE(SUM(r.amount) FILTER (WHERE ${RECEIPT_OTHER_MONTH}), 0) AS "otherAmount"
            FROM payment_receipts r
            JOIN payments p ON p.id = r."paymentId"
            JOIN students s ON s.id = p."studentId"
@@ -65,7 +69,7 @@ export class StatisticsOverviewService {
           WHERE ${CENTER_SCOPE}
             AND r."transferFromPaymentId" IS NULL
             AND r.status IN ('confirmed', 'pending')
-            AND ${RECEIPT_DAY} >= $3::date AND ${RECEIPT_DAY} < $4::date
+            AND ${INCOME_DAY} >= $3::date AND ${INCOME_DAY} < $4::date
           GROUP BY 1, 2`,
           day,
         ),
@@ -139,7 +143,13 @@ export class StatisticsOverviewService {
     const salaryRow = salaries.find((r: any) => r.kind === 'salary');
     const advanceRow = salaries.find((r: any) => r.kind === 'advance');
 
-    const income = { amount: sum(confirmed), count: sum(confirmed, 'count') };
+    const income = {
+      amount: sum(confirmed),
+      count: sum(confirmed, 'count'),
+      /** Shundan boshqa oyda tushgani (oktabr puli noyabrda / oldindan to'lov). */
+      otherMonthAmount: sum(confirmed, 'otherAmount'),
+      otherMonthCount: sum(confirmed, 'otherCount'),
+    };
     const refund = {
       amount: num(refunds[0]?.amount),
       count: num(refunds[0]?.count),
@@ -204,7 +214,7 @@ export class StatisticsOverviewService {
   /**
    * Oxirgi N oy (joriy oy bilan) — grafik uchun. Sahifadagi sana filtriga
    * bog'liq emas.
-   * - `income` — shu oyda kassaga tushgan pul (tasdiqlangan cheklar);
+   * - `income` — shu OY UCHUN tushgan pul (tasdiqlangan cheklar, `INCOME_DAY`);
    * - `charged` — shu oy uchun o'quvchilar to'lashi kerak bo'lgan pul;
    * - `students` — shu oyda kamida bir kun guruhda o'qigan o'quvchilar;
    * - `started` / `stopped` — o'qishni boshlagan / to'xtatganlar.
@@ -236,7 +246,7 @@ export class StatisticsOverviewService {
             JOIN students s ON s.id = p."studentId"
             JOIN centers c ON c.id = s."centerId"
            WHERE ${CENTER_SCOPE} AND r.status = 'confirmed' AND r."transferFromPaymentId" IS NULL
-             AND ${RECEIPT_DAY} >= m.month AND ${RECEIPT_DAY} < m.next) AS income,
+             AND ${INCOME_DAY} >= m.month AND ${INCOME_DAY} < m.next) AS income,
          (SELECT COALESCE(SUM(p."amountDue"), 0) FROM payments p
             JOIN students s ON s.id = p."studentId"
             JOIN centers c ON c.id = s."centerId"
