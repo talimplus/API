@@ -14,6 +14,7 @@ import { StudentsService } from '@/modules/students/students.service';
 import { RolesService } from '@/modules/roles/roles.service';
 import { StudentPersonalFeeService } from '@/modules/students/student-personal-fee.service';
 import { StudentRegistryService } from '@/modules/students/student-registry.service';
+import { StudentRegistryRequestsService } from '@/modules/students/student-registry-requests.service';
 import { ValidationException } from '@/common/exceptions/validation.exception';
 import {
   ClearPersonalFeeDto,
@@ -56,6 +57,7 @@ export class StudentsController {
     private readonly rolesService: RolesService,
     private readonly personalFeeService: StudentPersonalFeeService,
     private readonly registryService: StudentRegistryService,
+    private readonly registryRequests: StudentRegistryRequestsService,
   ) {}
 
   @Get()
@@ -195,6 +197,8 @@ export class StudentsController {
       id,
       !!student.isRegistry,
     );
+    // Admin tasdig'ini kutayotgan belgi (forma "kutilmoqda" deb ko'rsatadi).
+    student.registryRequest = await this.registryRequests.pendingFor(id);
     return student;
   }
 
@@ -225,14 +229,16 @@ export class StudentsController {
       req.user.role,
     );
     if (isRegistry && created?.id) {
-      const registry = await this.registryService.apply(
+      const res = await this.registryRequests.applyOrRequest(
+        req.user,
         created.id,
+        (await this.registryService.currentFlag(created.id)).centerId,
         true,
-        req.user?.userId ?? null,
         { fromDate: registryFrom, includePaidMonths: true },
       );
-      created.isRegistry = true;
-      created.registry = registry;
+      created.isRegistry = !!res.registry;
+      created.registry = res.registry;
+      created.registryRequest = res.registryRequest;
     }
     return created;
   }
@@ -372,7 +378,7 @@ export class StudentsController {
   }
 
   @Get(':id/registry-check')
-  @RequirePermissions('students.registry')
+  @RequirePermissions('students.registry', 'registry.approve')
   @ApiOperation({
     summary:
       "Reestrga kiritishdan oldin: `from` kunidan beri o'quvchi pul to'lagan oylar (ogohlantirish uchun)",
@@ -512,15 +518,20 @@ export class StudentsController {
       registryCurrent &&
       (isRegistry !== registryCurrent.isRegistry || registryDateChanged)
     ) {
-      const registry = await this.registryService.apply(
+      const res = await this.registryRequests.applyOrRequest(
+        req.user,
         id,
+        registryCurrent.centerId,
         isRegistry,
-        req.user?.userId ?? null,
         { fromDate: registryFrom, includePaidMonths: registryIncludePaid },
       );
       if (updated && typeof updated === 'object') {
-        updated.isRegistry = isRegistry;
-        updated.registry = registry;
+        // So'rov bo'lsa belgi hali o'zgarmagan.
+        updated.isRegistry = res.registry
+          ? isRegistry
+          : registryCurrent.isRegistry;
+        updated.registry = res.registry;
+        updated.registryRequest = res.registryRequest;
       }
     }
     return updated;

@@ -26,6 +26,8 @@ import { StudentBaseDiscountModule } from '@/modules/students/student-base-disco
 import { StudentHistoryModule } from '@/modules/student-history/student-history.module';
 import { RegistryPeriodsModule } from '@/modules/registry/registry-periods.module';
 import { StudentRegistryService } from '@/modules/students/student-registry.service';
+import { StudentRegistryRequestsService } from '@/modules/students/student-registry-requests.service';
+import { RegistryRequestsController } from './registry-requests.controller';
 
 @Module({
   imports: [
@@ -55,12 +57,14 @@ import { StudentRegistryService } from '@/modules/students/student-registry.serv
     StudentsController,
     StudentAliasController,
     GroupFinishController,
+    RegistryRequestsController,
   ],
   providers: [
     StudentsService,
     StudentStartDateService,
     StudentPersonalFeeService,
     StudentRegistryService,
+    StudentRegistryRequestsService,
   ],
   exports: [StudentsService],
 })

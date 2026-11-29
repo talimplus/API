@@ -506,6 +506,15 @@ export const PERMISSION_GROUPS: PermissionGroupDef[] = [
           ru: 'Ввод денег от государства и включение реестра',
         },
       },
+      {
+        // Presetlarda yo'q — default faqat admin. Bu ruxsatsiz xodim qo'ygan
+        // reestr belgisi so'rov bo'lib turadi, shu ruxsatli xodim tasdiqlaydi.
+        key: 'registry.approve',
+        label: {
+          uz: 'O‘quvchini reestrga kiritish so‘rovlarini tasdiqlash',
+          ru: 'Подтверждение заявок на включение ученика в реестр',
+        },
+      },
     ],
   },
   {

@@ -988,7 +988,7 @@ Swagger `summary`, obyekt (`entityId` — `:id` yoki yaratilgan yozuv `id` si),
 
 Reestrdagi o'quvchining oylik to'lovini davlat qoplaydi. Davlat tizimi bilan
 integratsiya **yo'q** — o'quvchida belgi, davlat tushirgan pul har oy qo'lda.
-Migratsiyalar `…079`, `…080` (belgi kun aniqligida, `payments.registryLessons`).
+Migratsiyalar `…079`, `…080` (belgi kun aniqligida, `payments.registryLessons`), `…081` (tasdiqlash so'rovlari).
 
 | Jadval / ustun | Ma'no |
 |---|---|
@@ -1020,6 +1020,15 @@ Migratsiyalar `…079`, `…080` (belgi kun aniqligida, `payments.registryLesson
   kundan. Tanlangan kundan keyingi tarix bekor bo'ladi. O'sha oydan joriy oygacha qatorlar (PAID
   ham) force qayta hisoblanadi (`recalculateForRegistry`) — o'qituvchi ulushi **o'sha oy**
   daromadiga tushadi. O'quvchining BARCHA guruhlariga.
+- **Tasdiqlash** (2026-11-29, migratsiya `…081`, `StudentRegistryRequestsService`): `registry.approve`
+  (presetlarda yo'q — admin) siz xodim qo'ygan/olgan belgi darhol yozilmaydi — `student_registry_requests`
+  (`pending`; bir o'quvchiga bitta, yangisi eskisini `cancelled` qiladi). Javobda `registryRequest`, belgi o'zgarmaydi.
+  `GET /registry/requests[?status]`, `/count`, `POST /registry/requests/:id/approve {includePaidMonths?}` (berilmasa —
+  so'rovchining javobi; avval `UPDATE … WHERE status='pending'` bilan "olinadi", xato bo'lsa `pending` ga qaytadi,
+  filial o'chiq — 422), `/reject {reason?}`. Tasdiqlovchining o'zi o'zgartirsa — darhol yoziladi va kutilayotgan
+  so'rov `cancelled`. Ssenariy (lokal, API): reception so'rovi → belgi yo'q, admin ro'yxatida `paidMonths`;
+  rad etish (ikkinchi marta — 400); qayta so'rov ikki marta → bitta pending; tasdiqlash → Ssenariy 2 natijasi bilan
+  bir xil; filial o'chiq — 422 va so'rov pending qoldi.
 - **Filial sozlamasi** (`PUT /registry/settings`, `registry.manage`): SHU OYDAN. O'chirilsa reestr
   o'quvchilari shu oydan oddiy to'lovga, o'tgan oylar tegilmaydi, **belgilar saqlanadi**; qayta
   yoqilsa ular yana reestrda (shu oy pul olinganlar — keyingi oydan). Front `flaggedStudents > 0`

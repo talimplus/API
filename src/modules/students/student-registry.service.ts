@@ -45,8 +45,12 @@ export class StudentRegistryService {
     dateChanged = false,
   ): Promise<void> {
     if (next === undefined || (next === current && !dateChanged)) return;
+    // Tasdiqlovchi (`registry.approve`) ham belgini qo'ya oladi.
     if (
-      !(await this.roles.userHasPermission(user, [STUDENT_REGISTRY_PERMISSION]))
+      !(await this.roles.userHasPermission(user, [
+        STUDENT_REGISTRY_PERMISSION,
+        'registry.approve',
+      ]))
     ) {
       throw new ForbiddenException(
         'O‘quvchiga davlat reestri belgisini qo‘yishga ruxsatingiz yo‘q',
