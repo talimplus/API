@@ -215,12 +215,35 @@ export class CreateStudentDto {
     description:
       "Davlat reestrida: o'quvchidan oylik to'lov olinmaydi, o'qituvchi guruh narxidan foizini oladi. " +
       "Faqat filialda reestr yoqilgan bo'lsa (`centers.registryEnabled`) va `students.registry` ruxsati bilan. " +
-      "Qo'yilsa shu oydan (shu oy pul olingan bo'lsa — keyingi oydan), olinsa shu oydan. " +
+      "`registryFrom` kunidan (berilmasa — shu oyning 1-kunidan) qo'yiladi yoki olinadi. " +
+      "O'sha oydan beri pul to'langan oylar bo'lsa: `registryIncludePaid = true` — ular ham reestrga kiradi " +
+      "(to'langan pul ortiqcha bo'ladi), aks holda reestr oxirgi to'langan oydan keyingi oydan. " +
+      'Oldindan tekshirish — `GET /students/:id/registry-check`. ' +
       'Javobda `registry: { effectiveFrom, deferred }`.',
   })
   @IsOptional()
   @IsBoolean()
   isRegistry?: boolean;
+
+  @ApiProperty({
+    example: '2026-10-01',
+    required: false,
+    description:
+      "Reestr belgisi qaysi kundan (YYYY-MM-DD). Sana o'zi o'zgarsa ham yuboriladi.",
+  })
+  @IsOptional()
+  @IsDateString()
+  registryFrom?: string;
+
+  @ApiProperty({
+    example: true,
+    required: false,
+    description:
+      'Pul to\'langan oylar ham reestrga kiritilsinmi (admin ogohlantirishda "ha" bosgan).',
+  })
+  @IsOptional()
+  @IsBoolean()
+  registryIncludePaid?: boolean;
 
   @ApiProperty({
     required: false,

@@ -117,6 +117,10 @@ export class Payment {
   @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
   registryAmount: number;
 
+  /** Shu oyning reestrga tushgan darslari (belgi oy o'rtasidan bo'lsa — qismi). */
+  @Column({ type: 'int', default: 0 })
+  registryLessons: number;
+
   /**
    * Reception qo'lda chiqarib tashlagan summa (manual exclusion).
    * amountDue hisoblanganda oxirida ayiriladi:

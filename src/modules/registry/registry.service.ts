@@ -2,10 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { dayjs } from '@/shared/utils/dayjs';
-import {
-  RegistryPeriodsService,
-  pickRegistryValue,
-} from '@/modules/registry/registry-periods.service';
+import { RegistryPeriodsService } from '@/modules/registry/registry-periods.service';
 import { TeacherEarningsService } from '@/modules/teacher-earnings/teacher-earnings.service';
 import { UserPayService } from '@/modules/users/user-pay.service';
 import { GroupFeeService } from '@/modules/groups/group-fee.service';
@@ -23,7 +20,14 @@ interface RegistryRow {
   groupMonthlyFee: number;
   lessonsPlanned: number;
   lessonsBillable: number;
+  /** Reestrga tushgan darslar (belgi oy o'rtasidan bo'lsa — qismi). */
+  registryLessons: number;
   registryAmount: number;
+  /** O'quvchining o'z darslari uchun qarzi (oy bo'lingan bo'lsa). */
+  amountDue: number;
+  amountPaid: number;
+  /** Reestr sabab ortiqcha bo'lib qolgan (qaytariladigan) pul. */
+  refundedAmount: number;
 }
 
 interface TeacherShare {
@@ -187,7 +191,8 @@ export class RegistryService {
       `SELECT p."id" AS "paymentId", p."studentId", s."firstName", s."lastName",
               s."centerId", p."groupId", g."name" AS "groupName",
               g."monthlyFee" AS "groupMonthlyFee",
-              p."lessonsPlanned", p."lessonsBillable", p."registryAmount"
+              p."lessonsPlanned", p."lessonsBillable", p."registryAmount",
+              p."registryLessons", p."amountDue", p."amountPaid", p."refundedAmount"
          FROM "payments" p
          JOIN "students" s ON s."id" = p."studentId"
          JOIN "groups" g ON g."id" = p."groupId"
@@ -207,7 +212,11 @@ export class RegistryService {
       groupMonthlyFee: Number(r.groupMonthlyFee ?? 0),
       lessonsPlanned: Number(r.lessonsPlanned ?? 0),
       lessonsBillable: Number(r.lessonsBillable ?? 0),
+      registryLessons: Number(r.registryLessons ?? 0),
       registryAmount: Number(r.registryAmount ?? 0),
+      amountDue: Number(r.amountDue ?? 0),
+      amountPaid: Number(r.amountPaid ?? 0),
+      refundedAmount: Number(r.refundedAmount ?? 0),
     }));
   }
 
@@ -335,7 +344,16 @@ export class RegistryService {
           [centerIds],
         )
       : [];
-    let cursor = first?.m ?? current;
+    // O'quvchi o'tgan sanadan (filial yoqilishidan oldin ham) kiritilgan bo'lishi mumkin.
+    const [firstRow] = centerIds.length
+      ? await this.ds.query(
+          `SELECT TO_CHAR(MIN(p."forMonth"), 'YYYY-MM-01') AS "m"
+             FROM "payments" p JOIN "students" s ON s."id" = p."studentId"
+            WHERE p."isRegistry" = true AND s."centerId" = ANY($1::int[])`,
+          [centerIds],
+        )
+      : [];
+    let cursor = [first?.m, firstRow?.m, current].filter(Boolean).sort()[0];
     // Juda uzun tarix — oxirgi 24 oy.
     const limit = dayjs(current).subtract(23, 'month').format('YYYY-MM-01');
     if (cursor < limit) cursor = limit;
@@ -382,8 +400,8 @@ export class RegistryService {
         centerId: c.id,
         name: c.name,
         enabledNow: c.registryEnabled,
-        enabledForMonth: pickRegistryValue(
-          await this.periods.centerPeriods(c.id),
+        enabledForMonth: await this.periods.isCenterEnabledForMonth(
+          c.id,
           month,
         ),
         note: ownState[0]?.note ?? null,
@@ -436,7 +454,13 @@ export class RegistryService {
         groupFee: round2(groupFee),
         lessonsPlanned: r.lessonsPlanned,
         lessonsBillable: r.lessonsBillable,
+        registryLessons: r.registryLessons,
         registryAmount: round2(r.registryAmount),
+        // O'quvchining o'zi: oyning reestrdan tashqari qismi uchun qarz va
+        // to'lagani; reestr oyida to'langan pul — `refundedAmount` (ortiqcha).
+        amountDue: round2(r.amountDue),
+        amountPaid: round2(r.amountPaid),
+        refundedAmount: round2(r.refundedAmount),
         teachers: list,
         teacherShare: round2(list.reduce((a, s) => a + s.share, 0)),
       });

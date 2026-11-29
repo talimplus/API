@@ -988,31 +988,38 @@ Swagger `summary`, obyekt (`entityId` — `:id` yoki yaratilgan yozuv `id` si),
 
 Reestrdagi o'quvchining oylik to'lovini davlat qoplaydi. Davlat tizimi bilan
 integratsiya **yo'q** — o'quvchida belgi, davlat tushirgan pul har oy qo'lda.
-Migratsiya `…079`.
+Migratsiyalar `…079`, `…080` (belgi kun aniqligida, `payments.registryLessons`).
 
 | Jadval / ustun | Ma'no |
 |---|---|
 | `center_registry_periods (centerId, fromMonth, enabled)` + `centers.registryEnabled` | filial sozlamasi, oyga bog'langan (ustun — joriy nusxa) |
-| `student_registry_periods (studentId, fromMonth, isRegistry)` + `students.isRegistry` | o'quvchi belgisi tarixi (ustun — admin oxirgi kiritgani) |
-| `payments.isRegistry` / `registryAmount` | shu oy reestr bo'yicha hisoblandimi va o'qituvchi foizi olinadigan summa |
+| `student_registry_periods (studentId, fromDate, isRegistry)` + `students.isRegistry` | o'quvchi belgisi tarixi, **kun** aniqligida (ustun — admin oxirgi kiritgani) |
+| `payments.isRegistry` / `registryAmount` / `registryLessons` | shu oyning reestr darslari bormi, ular soni va o'qituvchi foizi olinadigan summa |
 | `registry_state_payments (centerId, forMonth, amount, note)` | davlat shu oy filialga tushirgan pul |
 
-- Oy uchun qiymat — `fromMonth <= oy` ga mos ENG OXIRGI qator; qator yo'q — reestr **yo'q**
-  (`pickRegistryValue`). Oy reestrda = filial yoqilgan **va** o'quvchi belgilangan.
-- **Hisob** (`computeMonthBilling`): reestr oyida `amountDue = 0`, status `paid`;
-  `registryAmount = guruh narxi (shu oy, group_fee_periods) × billable / planned`. Shaxsiy narx,
-  chegirma va tekin oy reestr oyiga **tegmaydi**. Proratsiya (oy o'rtasida kelish/ketish, pauza) —
-  oddiy qoida bilan.
+- Dars kuni uchun qiymat — `fromDate <= kun` ga mos ENG OXIRGI qator; qator yo'q — reestr **yo'q**
+  (`pickRegistryValue`). Dars reestrda = filial shu oy yoqilgan **va** belgi shu kun `true`
+  (`registryDayChecker`). Filialning birinchi yozuvidan **oldingi** oylar yoqilgan hisoblanadi
+  (`pickCenterValue`) — noyabrda yoqilgan filialda o'quvchini oktabrdan kiritish mumkin.
+- **Hisob** (`computeMonthBilling`): reestr kunlaridagi darslar `registryLessons`,
+  `registryAmount = guruh narxi (shu oy, group_fee_periods) × registryLessons / planned` (tekin davr
+  ularga tegmaydi). Qolgan darslar uchun o'quvchi oddiy qoida bilan to'laydi (shaxsiy narx, foiz
+  chegirma; summadagi chegirma — bo'lingan oy to'liq emas, qo'llanmaydi). Butun oy reestrda —
+  `amountDue = 0`, status `paid`.
 - **O'qituvchi**: komissiya asosi = `amountPaid + registryAmount` (`sumPaidForGroupMonth`,
   `splitPaidForGroupMonth`). Pul tushishini kutmaydi — qator yaratilganda/qayta hisoblanganda
   daromad darhol qayta hisoblanadi. O'qituvchi almashgan oyda — darslar bo'yicha bo'linadi.
 - **Reestr qatori "ochiq"**: `openPaymentsQuery` `status != paid OR isRegistry` — 0/0 paid bo'lsa ham
   qayta hisoblanadi (ulush darslar bilan o'zgaradi, belgi olinsa qarz paydo bo'ladi).
-- **Belgi** (`PUT/POST /students` `isRegistry`, ruxsat `students.registry`, filial o'chiq — 422):
-  qo'yilsa shu oydan, lekin shu oy pul olingan bo'lsa (`amountPaid > 0` yoki pending chek, istalgan
-  guruh) — pul shu oyda qoladi, reestr **keyingi oydan** (`registry.deferred = true` javobda);
-  olib tashlansa — shu oydan. Joriy oy qatorlari force qayta hisoblanadi
-  (`recalculateCurrentMonthForRegistry`). O'quvchining BARCHA guruhlariga.
+- **Belgi** (`PUT/POST /students` `isRegistry` + `registryFrom` YYYY-MM-DD, ruxsat `students.registry`,
+  filial o'chiq — 422) — tanlangan **kundan** (berilmasa shu oyning 1-kunidan), o'tgan kun ham.
+  Sana o'zi o'zgarsa ham yuboriladi. O'sha oydan beri pul to'langan oylar bo'lsa
+  (`GET /students/:id/registry-check`, front so'raydi): `registryIncludePaid = true` — ular ham
+  reestrga, to'langan pul `refundedAmount` (ortiqcha: qaytarish yoki o'tkazish); aks holda reestr
+  oxirgi to'langan oydan **keyingi oydan** (`registry.deferred = true`). Olib tashlash — tanlangan
+  kundan. Tanlangan kundan keyingi tarix bekor bo'ladi. O'sha oydan joriy oygacha qatorlar (PAID
+  ham) force qayta hisoblanadi (`recalculateForRegistry`) — o'qituvchi ulushi **o'sha oy**
+  daromadiga tushadi. O'quvchining BARCHA guruhlariga.
 - **Filial sozlamasi** (`PUT /registry/settings`, `registry.manage`): SHU OYDAN. O'chirilsa reestr
   o'quvchilari shu oydan oddiy to'lovga, o'tgan oylar tegilmaydi, **belgilar saqlanadi**; qayta
   yoqilsa ular yana reestrda (shu oy pul olinganlar — keyingi oydan). Front `flaggedStudents > 0`
@@ -1027,6 +1034,10 @@ Migratsiya `…079`.
   = 435 000; shu oy chek bor o'quvchi — keyingi oydan; davlat puli 900 000 → foyda 380 000; kelajak
   oy — 422; o'chirish → qatorlar qarz bilan, belgi saqlandi; qayta yoqish → yana reestr; belgini
   olish → shu oydan qarz.
+- Ssenariy 2 (2026-11-29, kun aniqligi): oktabr to'langan (370 000, 13 dars) o'quvchi 15-oktabrdan
+  "ha" bilan → oktabr 6 dars o'zi 170 769 + 7 dars reestr 199 230.77, ortiqcha 199 230.77; noyabr
+  to'liq reestr; o'qituvchi oktabr (170 769 + 199 231) × 50% = 185 000 (ikki marta emas). 1-oktabrdan
+  olib tashlash → ortiqcha pul qarzni qayta yopdi. "Yo'q" bilan → oktabr oddiy, reestr 1-noyabrdan.
 
 ## 7. Migratsiyalar
 

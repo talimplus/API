@@ -41,8 +41,10 @@ export class StudentRegistryService {
     centerId: number | null | undefined,
     next: boolean | undefined,
     current = false,
+    /** Faqat sana o'zgarayotgan bo'lsa ham ruxsat kerak. */
+    dateChanged = false,
   ): Promise<void> {
-    if (next === undefined || next === current) return;
+    if (next === undefined || (next === current && !dateChanged)) return;
     if (
       !(await this.roles.userHasPermission(user, [STUDENT_REGISTRY_PERMISSION]))
     ) {
@@ -76,22 +78,42 @@ export class StudentRegistryService {
     };
   }
 
-  /** Belgini yozadi va joriy oyni qayta hisoblaydi; o'zgarmasa — `null`. */
+  /** Belgining hozirgi boshlanish kuni (forma uchun). */
+  currentFrom(studentId: number, flag: boolean) {
+    return this.registryPeriods.currentFrom(studentId, flag);
+  }
+
+  /** `from` kunidan beri o'quvchi pul to'lagan oylar — ogohlantirish uchun. */
+  async check(studentId: number, from: string) {
+    const fromMonth = this.registryPeriods.monthOf(from);
+    return {
+      from,
+      paidMonths: await this.registryPeriods.paidMonths(studentId, fromMonth),
+    };
+  }
+
+  /**
+   * Belgini yozadi va o'zgargan oylarni (o'tgan oylar ham) qayta hisoblaydi;
+   * o'zgarmasa — `null`.
+   */
   async apply(
     studentId: number,
     next: boolean | undefined,
     actorId: number | null,
+    opts: { fromDate?: string | null; includePaidMonths?: boolean } = {},
   ): Promise<StudentRegistryResult | null> {
     if (next === undefined) return null;
     const res = await this.registryPeriods.setStudentFlag(
       studentId,
       next,
       actorId,
+      opts,
     );
     if (!res.changed || !res.effectiveFrom) return null;
-    if (!res.deferred) {
-      await this.payments.recalculateCurrentMonthForRegistry([studentId]);
-    }
+    await this.payments.recalculateForRegistry(
+      [studentId],
+      res.recalcFrom ?? undefined,
+    );
     return { effectiveFrom: res.effectiveFrom, deferred: res.deferred };
   }
 }

@@ -14,6 +14,7 @@ import { StudentsService } from '@/modules/students/students.service';
 import { RolesService } from '@/modules/roles/roles.service';
 import { StudentPersonalFeeService } from '@/modules/students/student-personal-fee.service';
 import { StudentRegistryService } from '@/modules/students/student-registry.service';
+import { ValidationException } from '@/common/exceptions/validation.exception';
 import {
   ClearPersonalFeeDto,
   PreviewClearPersonalFeeDto,
@@ -185,7 +186,16 @@ export class StudentsController {
   @ApiOperation({ summary: 'Get student by id' })
   @ApiResponse({ type: StudentResponseDto })
   async findOne(@Req() req: any, @Param('id', ParseIntPipe) id: number) {
-    return this.studentService.findById(req.user.organizationId, id);
+    const student: any = await this.studentService.findById(
+      req.user.organizationId,
+      id,
+    );
+    // Reestr belgisi qaysi kundan — formadagi sana maydoni uchun.
+    student.registryFrom = await this.registryService.currentFrom(
+      id,
+      !!student.isRegistry,
+    );
+    return student;
   }
 
   @Post()
@@ -199,12 +209,15 @@ export class StudentsController {
       req.user.role === UserRole.ADMIN ||
       req.user.role === UserRole.SUPER_ADMIN;
     const isRegistry = dto.isRegistry;
+    const registryFrom = dto.registryFrom;
     await this.registryService.assertCanSet(
       req.user,
       isAdmin ? (dto.centerId ?? req.user.centerId) : req.user.centerId,
       isRegistry,
     );
     delete dto.isRegistry;
+    delete dto.registryFrom;
+    delete dto.registryIncludePaid;
     const created: any = await this.studentService.create(
       dto,
       req.user.centerId,
@@ -216,6 +229,7 @@ export class StudentsController {
         created.id,
         true,
         req.user?.userId ?? null,
+        { fromDate: registryFrom, includePaidMonths: true },
       );
       created.isRegistry = true;
       created.registry = registry;
@@ -357,6 +371,36 @@ export class StudentsController {
     );
   }
 
+  @Get(':id/registry-check')
+  @RequirePermissions('students.registry')
+  @ApiOperation({
+    summary:
+      "Reestrga kiritishdan oldin: `from` kunidan beri o'quvchi pul to'lagan oylar (ogohlantirish uchun)",
+  })
+  @ApiQuery({ name: 'from', required: true, example: '2026-10-01' })
+  @ApiResponse({
+    status: 200,
+    schema: {
+      example: {
+        from: '2026-10-01',
+        paidMonths: [{ forMonth: '2026-10-01', amount: 400000 }],
+      },
+    },
+  })
+  async registryCheck(
+    @Param('id', ParseIntPipe) id: number,
+    @Query('from') from: string,
+    @Req() req: any,
+  ) {
+    await this.studentService.findById(req.user.organizationId, id);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from ?? '')) {
+      throw new ValidationException({
+        from: "Sana YYYY-MM-DD ko'rinishida bo'lsin",
+      });
+    }
+    return this.registryService.check(id, from);
+  }
+
   @Get(':id/reactivation')
   @RequirePermissions('students.changeStatus')
   @ApiOperation({
@@ -429,20 +473,33 @@ export class StudentsController {
       );
     }
     const isRegistry = dto.isRegistry;
+    const registryFrom = dto.registryFrom
+      ? dto.registryFrom.slice(0, 10)
+      : undefined;
+    const registryIncludePaid = !!dto.registryIncludePaid;
     delete dto.isRegistry;
+    delete dto.registryFrom;
+    delete dto.registryIncludePaid;
     let registryCurrent: {
       isRegistry: boolean;
       centerId: number | null;
     } | null = null;
+    let registryDateChanged = false;
     if (isRegistry !== undefined) {
       // Tashkilot chegarasi — `findById` (boshqa tashkilot o'quvchisi 404).
       await this.studentService.findById(req.user.organizationId, id);
       registryCurrent = await this.registryService.currentFlag(id);
+      registryDateChanged =
+        !!registryFrom &&
+        isRegistry === registryCurrent.isRegistry &&
+        registryFrom !==
+          (await this.registryService.currentFrom(id, isRegistry));
       await this.registryService.assertCanSet(
         req.user,
         registryCurrent.centerId,
         isRegistry,
         registryCurrent.isRegistry,
+        registryDateChanged,
       );
     }
     const updated: any = await this.studentService.update(
@@ -451,11 +508,15 @@ export class StudentsController {
       dto,
       req.user?.userId ?? null,
     );
-    if (registryCurrent && isRegistry !== registryCurrent.isRegistry) {
+    if (
+      registryCurrent &&
+      (isRegistry !== registryCurrent.isRegistry || registryDateChanged)
+    ) {
       const registry = await this.registryService.apply(
         id,
         isRegistry,
         req.user?.userId ?? null,
+        { fromDate: registryFrom, includePaidMonths: registryIncludePaid },
       );
       if (updated && typeof updated === 'object') {
         updated.isRegistry = isRegistry;

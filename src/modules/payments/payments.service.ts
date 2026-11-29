@@ -1148,6 +1148,7 @@ export class PaymentsService {
           // davlat reestri oyi: o'quvchi to'lamaydi, o'qituvchi shu summadan foiz oladi
           isRegistry: !!p.isRegistry,
           registryAmount: Number(p.registryAmount ?? 0),
+          registryLessons: Number(p.registryLessons ?? 0),
         };
       }),
     );
@@ -1241,13 +1242,16 @@ export class PaymentsService {
         createdAt: student.createdAt,
         centerId: student.centerId,
         centerName: (student as any).center?.name ?? null,
-        // Reestr belgisi (admin kiritgani) va shu oy haqiqatan reestrdami
-        // (filial sozlamasi + belgi tarixi; pul olingan oy — keyingi oydan).
+        // Reestr belgisi (admin kiritgani), u qaysi kundan va bugun haqiqatan
+        // reestrdami (filial sozlamasi + belgi tarixi).
         isRegistry: !!student.isRegistry,
-        registryThisMonth: await this.registryPeriods.isRegistryForMonth(
+        registryFrom: await this.registryPeriods.currentFrom(
+          student.id,
+          !!student.isRegistry,
+        ),
+        registryThisMonth: await this.registryPeriods.isRegistryOnDate(
           student.id,
           student.centerId,
-          this.registryPeriods.currentMonth(),
         ),
         subject: student.subject
           ? { id: student.subject.id, name: (student.subject as any).name }
@@ -2536,6 +2540,8 @@ export class PaymentsService {
     isRegistry: boolean;
     /** Reestr oyida o'qituvchi foizi olinadigan summa: guruh narxi × darslar ulushi. */
     registryAmount: number;
+    /** Reestrga tushgan darslar (oy o'rtasidan boshlansa — qismi). */
+    registryLessons: number;
   }> {
     const {
       student,
@@ -2581,28 +2587,59 @@ export class PaymentsService {
           group.id,
           forMonth,
         );
-    // Davlat reestri: o'quvchi to'lamaydi, o'qituvchi esa guruh narxidan
-    // foizini oladi — tekin oy, chegirma va shaxsiy narx bu oyga tegmaydi.
-    const isRegistry = await this.registryPeriods.isRegistryForMonth(
+    // Davlat reestri (KUN aniqligida): reestr kunlaridagi darslar uchun o'quvchi
+    // to'lamaydi, o'qituvchi esa guruh narxidan foizini oladi — tekin davr,
+    // chegirma va shaxsiy narx bu darslarga tegmaydi. Qolgan darslar oddiy.
+    const isRegistryDay = await this.registryPeriods.registryDayChecker(
       student.id,
       student.centerId,
       forMonth,
     );
     // Preview nusxalari bilan hisoblangan tekin davr umumiy keshga tushmaydi.
-    const freeWindow = isRegistry
-      ? null
-      : freeWindowOverride !== undefined
+    const freeWindow =
+      freeWindowOverride !== undefined
         ? freeWindowOverride
         : await this.resolveFreeWindow(student);
-    const { lessonsPlanned, lessonsBillable, billableDates, lessonsPaused } =
-      this.computeMonthLessonCounts({
-        group,
-        forMonth,
-        studentActiveStart,
-        studentActiveEndExclusive: effectiveEndExclusive,
-        enrollmentWindows,
-        freeWindow,
-      });
+    const counts = this.computeMonthLessonCounts({
+      group,
+      forMonth,
+      studentActiveStart,
+      studentActiveEndExclusive: effectiveEndExclusive,
+      enrollmentWindows,
+      freeWindow,
+    });
+    const { lessonsPlanned, lessonsPaused } = counts;
+    let { lessonsBillable, billableDates } = counts;
+
+    let registryLessons = 0;
+    let registryAmount = 0;
+    let selfDates = billableDates;
+    if (isRegistryDay && lessonsPlanned) {
+      // Reestr darslari tekin davrdan qat'i nazar sanaladi.
+      const all = freeWindow
+        ? this.computeMonthLessonCounts({
+            group,
+            forMonth,
+            studentActiveStart,
+            studentActiveEndExclusive: effectiveEndExclusive,
+            enrollmentWindows,
+            freeWindow: null,
+          }).billableDates
+        : billableDates;
+      const registryDates = all.filter(isRegistryDay);
+      if (registryDates.length) {
+        registryLessons = registryDates.length;
+        const groupFee = await this.resolveGroupFeeForMonth(group, forMonth);
+        registryAmount = this.round2(
+          groupFee * (registryLessons / lessonsPlanned),
+        );
+        selfDates = billableDates.filter((d) => !isRegistryDay(d));
+        const billable = new Set([...selfDates, ...registryDates]);
+        billableDates = all.filter((d) => billable.has(d));
+        lessonsBillable = billableDates.length;
+      }
+    }
+    const isRegistry = registryLessons > 0;
 
     // EXCUSED (sababli) darslar endi to'lovni kamaytirmaydi (Req1) — faqat
     // ma'lumot uchun sanaymiz. Kamaytirish faqat qo'lda (manualExcludedAmount)
@@ -2612,11 +2649,7 @@ export class PaymentsService {
       : 0;
     const effectiveBillable = lessonsBillable;
 
-    if (isRegistry) {
-      const groupFee = await this.resolveGroupFeeForMonth(group, forMonth);
-      const registryAmount = lessonsPlanned
-        ? this.round2(groupFee * (lessonsBillable / lessonsPlanned))
-        : 0;
+    if (isRegistry && !selfDates.length) {
       return {
         studentActiveStart,
         lessonsPlanned,
@@ -2628,6 +2661,7 @@ export class PaymentsService {
         amountDue: 0,
         isRegistry,
         registryAmount,
+        registryLessons,
       };
     }
 
@@ -2644,17 +2678,19 @@ export class PaymentsService {
       student,
       group,
       forMonth,
-      billableDates,
+      billableDates: selfDates,
       personalFeeClearedFrom,
     });
 
+    // Reestr bilan bo'lingan oyda o'quvchi faqat o'z darslari uchun to'laydi
+    // (summadagi chegirma to'liq oy bo'lmagani uchun qo'llanmaydi).
     const amountDue = this.computeAmountDue({
       baseMonthlyFee,
       lessonsPlanned,
-      lessonsBillable, // excused ayirilmaydi
+      lessonsBillable: selfDates.length, // excused ayirilmaydi
       lessonsPaused,
       discountPercent,
-      discountAmount,
+      discountAmount: isRegistry ? 0 : discountAmount,
       manualExcludedAmount,
     });
 
@@ -2667,8 +2703,9 @@ export class PaymentsService {
       discountPercent,
       discountAmount,
       amountDue,
-      isRegistry: false,
-      registryAmount: 0,
+      isRegistry,
+      registryAmount,
+      registryLessons,
     };
   }
 
@@ -2918,6 +2955,7 @@ export class PaymentsService {
         amountDue,
         isRegistry,
         registryAmount,
+        registryLessons,
       } = await this.computeMonthBilling({
         student: p.student,
         group: p.group,
@@ -2927,6 +2965,7 @@ export class PaymentsService {
       });
       p.isRegistry = isRegistry;
       p.registryAmount = registryAmount as any;
+      p.registryLessons = registryLessons;
 
       const { dueDate, hardDueDate } = this.computeDueDates(forMonth, timezone);
 
@@ -3046,6 +3085,7 @@ export class PaymentsService {
         amountDue,
         isRegistry,
         registryAmount,
+        registryLessons,
       } = await this.computeMonthBilling({
         student: p.student,
         group: p.group,
@@ -3054,6 +3094,7 @@ export class PaymentsService {
       });
       p.isRegistry = isRegistry;
       p.registryAmount = (lessonsBillable ? registryAmount : 0) as any;
+      p.registryLessons = lessonsBillable ? registryLessons : 0;
 
       const amountPaid = Number(p.amountPaid ?? 0);
 
@@ -3900,6 +3941,7 @@ export class PaymentsService {
         p.hardDueDate ? dayjs(p.hardDueDate).format('YYYY-MM-DD') : null,
         p.isRegistry ? 1 : 0,
         Number(p.registryAmount ?? 0),
+        Number(p.registryLessons ?? 0),
       ].join('|');
     const before = new Map<number, string>();
 
@@ -3930,6 +3972,7 @@ export class PaymentsService {
         amountDue,
         isRegistry,
         registryAmount,
+        registryLessons,
       } = await this.computeMonthBilling({
         student: p.student,
         group: p.group,
@@ -4002,6 +4045,7 @@ export class PaymentsService {
       p.status = this.statusFor(newAmountPaid, newDue);
       p.isRegistry = isRegistry;
       p.registryAmount = (noLessons ? 0 : registryAmount) as any;
+      p.registryLessons = noLessons ? 0 : registryLessons;
       p.dueDate = dueDate as any;
       p.hardDueDate = hardDueDate as any;
 
@@ -4079,6 +4123,7 @@ export class PaymentsService {
           hardDueDate: p.hardDueDate,
           isRegistry: p.isRegistry,
           registryAmount: p.registryAmount,
+          registryLessons: p.registryLessons,
         } as any);
         return true;
       });
@@ -4316,23 +4361,34 @@ export class PaymentsService {
   }
 
   /**
-   * Reestr belgisi yoki filial sozlamasi o'zgardi — o'quvchilarning JORIY oy
-   * qatorlari (PAID ham, chunki 0/0 qator ham reestrga o'tishi mumkin)
-   * majburan qayta hisoblanadi. O'tgan oylar tegilmaydi. O'qituvchi ulushi
-   * `recalcOpenPaymentRows` ichida qayta hisoblanadi.
+   * Reestr belgisi yoki filial sozlamasi o'zgardi — o'quvchilarning `fromMonth`
+   * dan joriy oygacha bo'lgan qatorlari (PAID ham: to'langan oy reestrga
+   * o'tsa pul ortiqcha bo'ladi) majburan qayta hisoblanadi. O'qituvchi ulushi
+   * o'sha oylar uchun `recalcOpenPaymentRows` ichida qayta hisoblanadi.
    */
-  async recalculateCurrentMonthForRegistry(studentIds: number[]) {
+  async recalculateForRegistry(studentIds: number[], fromMonth?: string) {
     if (!studentIds.length) return;
+    const current = dayjs().startOf('month');
+    const from = fromMonth ? dayjs(fromMonth).startOf('month') : current;
+    const monthsBack = Math.max(1, current.diff(from, 'month') + 1);
     for (const id of studentIds) {
-      await this.ensurePaymentsForStudent(id, { onlyCurrentMonth: true });
+      await this.ensurePaymentsForStudent(id, {
+        onlyCurrentMonth: monthsBack === 1,
+        maxMonthsBack: monthsBack,
+      });
     }
     this.resetBillingCaches();
     this.joinedAtCache.clear();
     this.enrollmentsService.clearCache();
-    const payments = await this.openPaymentsQuery(1, true)
+    this.registryPeriods.clearCache();
+    const payments = await this.openPaymentsQuery(monthsBack, true)
       .andWhere('payments.studentId IN (:...studentIds)', { studentIds })
       .getMany();
     await this.recalcOpenPaymentRows(payments, { force: true });
+  }
+
+  async recalculateCurrentMonthForRegistry(studentIds: number[]) {
+    await this.recalculateForRegistry(studentIds);
   }
 
   /**
@@ -4506,6 +4562,7 @@ export class PaymentsService {
             amountDue,
             isRegistry,
             registryAmount,
+            registryLessons,
           } = billing;
 
           if (!lessonsPlanned) {
@@ -4530,7 +4587,10 @@ export class PaymentsService {
             forMonth: forMonth as any,
             amountDue,
             amountPaid: 0,
-            status: isRegistry ? PaymentStatus.PAID : PaymentStatus.UNPAID,
+            // Reestr qatori: o'z darslari bo'lmasa 0/0 "paid"; oddiy qator — har doim unpaid.
+            status: isRegistry
+              ? this.statusFor(0, amountDue)
+              : PaymentStatus.UNPAID,
             dueDate: dueDate as any,
             hardDueDate: hardDueDate as any,
             lessonsPlanned,
@@ -4538,6 +4598,7 @@ export class PaymentsService {
             lessonsExcused,
             isRegistry,
             registryAmount: registryAmount as any,
+            registryLessons,
           });
           existingSet.add(key);
 
@@ -5342,6 +5403,7 @@ export class PaymentsService {
       amountDue,
       isRegistry,
       registryAmount,
+      registryLessons,
     } = await this.computeMonthBilling({
       student: payment.student!,
       group: payment.group!,
@@ -5362,6 +5424,7 @@ export class PaymentsService {
     payment.amountDue = amountDue as any;
     payment.isRegistry = isRegistry;
     payment.registryAmount = registryAmount as any;
+    payment.registryLessons = registryLessons;
 
     // Yangi qarzdan ortiq to'langan pul — qaytariladigan pul (yo'qolmaydi).
     let currentPaid = Number(payment.amountPaid ?? 0);

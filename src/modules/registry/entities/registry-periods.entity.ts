@@ -11,8 +11,8 @@ import { Student } from '@/modules/students/entities/students.entity';
 import { Center } from '@/modules/centers/entities/centers.entity';
 
 /**
- * O'quvchining reestr belgisi tarixi (oy aniqligida). Oy uchun qiymat —
- * `fromMonth <= oy` ga mos ENG OXIRGI qator; mos qator bo'lmasa — reestr YO'Q.
+ * O'quvchining reestr belgisi tarixi (KUN aniqligida). Dars kuni uchun qiymat —
+ * `fromDate <= kun` ga mos ENG OXIRGI qator; mos qator bo'lmasa — reestr YO'Q.
  */
 @Entity('student_registry_periods')
 export class StudentRegistryPeriod {
@@ -27,7 +27,7 @@ export class StudentRegistryPeriod {
   studentId: number;
 
   @Column({ type: 'date' })
-  fromMonth: Date;
+  fromDate: Date;
 
   @Column()
   isRegistry: boolean;
