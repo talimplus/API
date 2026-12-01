@@ -163,7 +163,7 @@ export class CreateStudentDto {
   @ApiProperty({
     example: 20000,
     description:
-      "Permanent fixed discount per month (so'm) — the amount counterpart of discountPercent. Full months only.",
+      "Permanent fixed discount per month (so'm) — the amount counterpart of discountPercent (not both). Partial months get the billable/planned share.",
     required: false,
     default: 0,
   })

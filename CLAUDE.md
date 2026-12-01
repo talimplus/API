@@ -287,10 +287,10 @@ Bitta qator = `(studentId, groupId, forMonth)` unique. Oy — `YYYY-MM-01` (DATE
 ```
 baseMonthlyFee = <shu OY, shu GURUH shaxsiy narxi> > 0 ? o'sha
                                                       : <shu OY uchun guruh narxi>
-amountDue = baseMonthlyFee
-          * (lessonsBillable / lessonsPlanned)   // proratsiya
-          * (1 - discountPercent / 100)          // chegirma
+amountDue = max(0, baseMonthlyFee * (1 - discountPercent / 100) - discountAmount)
+          * (lessonsBillable / lessonsPlanned)   // proratsiya (summa chegirma ham)
           - manualExcludedAmount                 // reception qo'lda chiqargan summa
+          // yagona manba: payments/amount-due.util.ts
 ```
 
 - `lessonsPlanned` — **to'liq kalendar oy** jadvali bo'yicha darslar soni
@@ -300,8 +300,19 @@ amountDue = baseMonthlyFee
   `plannedStudyUntilDate`). Oy o'rtasida qo'shilish/ketish shu yerda proratsiya bo'ladi.
 - `lessonsExcused` (sababli) — **to'lovni kamaytirmaydi**, faqat ma'lumot (Req1).
   Kamaytirish faqat qo'lda: `manualExcludedAmount` (+ sabab majburiy).
-- Chegirma — `student_discount_periods` (oy oralig'i, stacking, 100% cap) +
-  doimiy `students.discountPercent` / `students.discountAmount`.
+- Chegirma — `student_discount_periods` (oy oralig'i, `toMonth` EXCLUSIVE, 100% cap) +
+  doimiy `student_base_discounts`. Bir guruh uchun davrlar ustma-ust tushsa 422
+  ("barcha guruhlar" davri har bir guruh davri bilan kesishadi). Formada "Davrlar
+  bo'yicha" yoqilsa doimiy chegirma olib tashlanadi (odatiy oy qoidasi bilan).
+  Eski `students.discountPercent + discountAmount` ham XOR (2026-12-01, audit:
+  `docs/billing-spec.md`).
+- **Tugatildi (`finished`)** — `stopped` kabi: so'ralgan sana (default bugun) da barcha
+  a'zolik oynalari yopiladi va hisob shu kundan to'xtaydi; shu sanadan keyin
+  qatnashgan darsi bo'lsa — oxirgi qatnashgan darsdan keyingi kundan.
+- **Har qanday qayta hisob** (tungi sync, guruh, o'quvchi) 0/0 "paid" qatorni ham
+  yangilaydi, va dars qolmagan qatorni a'zolik oynasi bor va guruh o'sha oyda
+  ishlayotgan bo'lsa o'chirmaydi (0 da qoldiradi). Tuzatish skripti:
+  `src/scripts/payments-repair.ts` (dry-run / `--apply`).
 - **Doimiy chegirma oyga bog'langan** (`student_base_discounts`, `StudentBaseDiscountService`,
   guruh narxi davrlari bilan bir xil uslub). `PUT /students/:id` da qiymat o'zgarsa:
   shu oy uchun o'quvchidan pul olinmagan bo'lsa (`amountPaid = 0` va `pending` chek

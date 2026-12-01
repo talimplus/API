@@ -78,6 +78,23 @@ export function enrolledGroupIdsSince(
   return [...ids].sort((a, b) => a - b);
 }
 
+/**
+ * The group has lessons-range overlap with the month: `startDate` is on or
+ * before the month's last day and `endDate` (inclusive) is on or after its
+ * first day. A month outside the group's dates has nothing to bill, so its
+ * empty row may be deleted even when an enrollment window is still open.
+ */
+export function groupRunsInMonth(
+  group: { startDate?: string | Date | null; endDate?: string | Date | null },
+  forMonth: string,
+): boolean {
+  const first = dayjs(forMonth).startOf('month').format('YYYY-MM-DD');
+  const last = dayjs(forMonth).endOf('month').format('YYYY-MM-DD');
+  if (group.startDate && dateOnly(group.startDate) > last) return false;
+  if (group.endDate && dateOnly(group.endDate) < first) return false;
+  return true;
+}
+
 export function paymentStatusFor(paid: number, due: number): PaymentStatus {
   if (paid >= due) return PaymentStatus.PAID;
   if (paid > 0) return PaymentStatus.PARTIAL;

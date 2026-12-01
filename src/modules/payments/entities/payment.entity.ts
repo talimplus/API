@@ -124,7 +124,7 @@ export class Payment {
   /**
    * Reception qo'lda chiqarib tashlagan summa (manual exclusion).
    * amountDue hisoblanganda oxirida ayiriladi:
-   *   amountDue = prorated * (1 - discount/100) - manualExcludedAmount.
+   *   amountDue = max(0, fee*(1 - pct/100) - amount) * billable/planned - manualExcludedAmount.
    * Recalc paytida saqlanadi (o'chib ketmaydi).
    */
   @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })

@@ -5,6 +5,7 @@ import {
   enrolledGroupIdsForMonth,
   enrolledGroupIdsSince,
   enrollmentOverlapsMonth,
+  groupRunsInMonth,
   isMoneylessPaymentRow,
   paymentStatusFor,
 } from '@/modules/payments/payment-recalc.util';
@@ -190,5 +191,65 @@ describe('payment-recalc.util', () => {
         false,
       );
     });
+  });
+
+  describe('groupRunsInMonth', () => {
+    it('group running through the month', () => {
+      expect(
+        groupRunsInMonth(
+          { startDate: '2026-01-10', endDate: null },
+          '2026-11-01',
+        ),
+      ).toBe(true);
+    });
+    it('group ended before the month → empty row may be deleted', () => {
+      expect(
+        groupRunsInMonth(
+          { startDate: '2026-01-10', endDate: '2026-10-31' },
+          '2026-11-01',
+        ),
+      ).toBe(false);
+    });
+    it('group ending mid-month still runs in that month', () => {
+      expect(
+        groupRunsInMonth(
+          { startDate: '2026-01-10', endDate: '2026-11-15' },
+          '2026-11-01',
+        ),
+      ).toBe(true);
+    });
+    it('group starting after the month does not run in it', () => {
+      expect(
+        groupRunsInMonth(
+          { startDate: '2026-12-01', endDate: null },
+          '2026-11-01',
+        ),
+      ).toBe(false);
+    });
+  });
+
+  // Students 812/814/818 (prod, Nov 2026): rows created at 0 under a 100%
+  // discount stayed 0/0 "paid" after the discount was removed, because the
+  // org-wide recalculation skipped paid rows. A moneyless row is now repriced
+  // by every recalculation, and kept (not deleted) while enrolled.
+  it('regression 812: a 0/0 paid row is moneyless and kept while enrolled', () => {
+    expect(
+      isMoneylessPaymentRow({
+        amountDue: 0,
+        amountPaid: 0,
+        refundedAmount: 0,
+        transferredOutAmount: 0,
+        creditAmount: 0,
+      }),
+    ).toBe(true);
+    expect(
+      decideRecalcRowAction({
+        noLessons: true,
+        amountPaid: 0,
+        hasReceipts: false,
+        hasEnrollment: true,
+        keepEnrolledRows: true,
+      }),
+    ).toBe(RecalcRowAction.UPDATE);
   });
 });

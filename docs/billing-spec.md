@@ -56,3 +56,30 @@ transfer settlement and previews. Steps:
 | D13 | docs | CLAUDE.md §6.3 code block, `payment.entity.ts:127` and `create-student.dto.ts:166` describe the old formula ("amount only on full months") | — |
 | D14 | data | group 150's price is 370 (from 2026-10); its students are billed through personal fees | any student in group 150 without a personal fee would be billed 256 UZS |
 | D15 | imported rows | rows created by the one-off import (`createdAt` = midnight on the 1st) hold imported amounts and do not follow the rules | 859 rows, 97 differ (all paid) |
+
+## 4. Decisions and fixes (2026-12-01)
+
+The center owner asked for the correct behavior without going through each
+question; scope is org 38 (the other organizations are test accounts).
+
+| # | Decision | Status |
+|---|---|---|
+| D1 | Every recalculation (nightly sync, group, student) reprices 0/0 `paid` rows. A row with no lessons is kept at 0 (not deleted) while the student has an enrollment window in that month and the group runs in it (`groupRunsInMonth`). | fixed |
+| D2 | Kept on purpose: `initGroupDiscount` writes the current month and relies on the earliest row for a backdated start. | no change |
+| D3 | `toMonth` stays exclusive; the form shows a hint ("Oct → Nov = October only"). | fixed (hint) |
+| D4 | Only ACTIVE students get new rows; recalculation applies the stop boundary. | no change |
+| D5 | `finished` closes every open window on the chosen date (default today; past allowed). If the student attended a lesson on or after it, the window closes the day after the last attended lesson. | fixed |
+| D6 | Lesson overrides stay out of billing. | no change |
+| D7 | Telegram debt reminders subtract pending receipts (money handed to reception). Statistics keep both figures (`remainingAmount`, `collectableAmount`). | fixed |
+| D8 | `PUT /payments/calculate/:id` returns `discountAmountMonthly` / `discountAmountApplied`; the dialog shows them. | fixed |
+| D9 | Legacy `discountPercent` + `discountAmount` together → 422. | fixed |
+| D10 | Overlapping periods for the same group → 422 (`findOverlappingPeriods`). An amount above the fee is still capped at runtime. | fixed (overlap) |
+| D11 | A group-scoped discount stays with its group (discounts are tied to groups). | no change |
+| D12 | Migration `1760000000082-LegacyDiscountToHistory` copies the columns into history; amounts do not change. Not run. | migration written |
+| D13 | Formula comments updated (`payment.entity.ts`, `create-student.dto.ts`, `ResolvedDiscount`, CLAUDE.md §6.3). | fixed |
+| D14 | Group 150 price 370 — data, to be corrected in the cabinet. | open (data) |
+| D15 | Imported rows are org 27 (test). | not relevant |
+| Q2 | Periods mode removes the permanent discount (usual month rule: this month if nothing paid yet, else next month). | fixed |
+| Q11 | Rounding stays at 0.01. | no change |
+| Q13 | Rows 812/814/818 (Nov) are repriced by the nightly sync after deploy. | via D1 |
+| Q14/Q15 | Rows with money or in a month whose teacher salary is paid are listed by `scripts/payments-repair.ts`, never applied by it. | script |

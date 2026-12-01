@@ -1,3 +1,4 @@
+import { findOverlappingPeriods } from '@/modules/students/discount-period.util';
 import { OrganizationsService } from '@/modules/organizations/organizations.service';
 import { CreateStudentDto } from '@/modules/students/dto/create-student.dto';
 import { UpdateStudentDto } from '@/modules/students/dto/update-student.dto';
@@ -882,8 +883,7 @@ export class StudentsService {
       reason?: string;
     }>,
   ) {
-    // NOTE: overlaps are ALLOWED (stacking discounts). Only dates and values are validated.
-    return periods.map((p) => {
+    const normalized = periods.map((p) => {
       const from = this.normalizeMonth(p.fromMonth);
       const to = p.toMonth ? this.normalizeMonth(p.toMonth) : null;
       // Exclusive end: toMonth must be > fromMonth
@@ -901,6 +901,31 @@ export class StudentsService {
         reason: p.reason ?? null,
       };
     });
+    // Two periods covering the same month of the same group would stack
+    // silently (percents and amounts add up).
+    const overlap = findOverlappingPeriods(normalized);
+    if (overlap) {
+      throw new ValidationException({
+        discountPeriods: `Chegirma davrlari ustma-ust tushmoqda (${overlap[0].fromMonth.slice(0, 7)} va ${overlap[1].fromMonth.slice(0, 7)})`,
+      });
+    }
+    return normalized;
+  }
+
+  /** Legacy `discountPercent` + `discountAmount` follow the same XOR rule. */
+  private assertLegacyDiscountValue(dto: {
+    discountPercent?: number | null;
+    discountAmount?: number | null;
+  }) {
+    if (
+      Number(dto.discountPercent ?? 0) > 0 &&
+      Number(dto.discountAmount ?? 0) > 0
+    ) {
+      throw new ValidationException({
+        discountAmount:
+          'Chegirma foizda yoki summada bo‘lishi kerak, ikkalasi birga emas',
+      });
+    }
   }
 
   private async replaceDiscountPeriodsForStudent(
@@ -1443,6 +1468,7 @@ export class StudentsService {
 
     if (!user) throw new BadRequestException('Nomalum xatolik');
 
+    if (!dto.baseDiscounts) this.assertLegacyDiscountValue(dto);
     if (dto.baseDiscounts) {
       await this.validateBaseDiscounts(null, dto.baseDiscounts);
       if (
@@ -1786,7 +1812,10 @@ export class StudentsService {
         free && free.from < this.baseDiscountService.currentMonth();
       if (started) delete (dto as any).freeMonths;
       else dto.freeMonths = 0;
-    } else if (baseDiscounts) {
+    } else if (!baseDiscounts) {
+      this.assertLegacyDiscountValue(dto as any);
+    }
+    if (!clearDiscount && baseDiscounts) {
       await this.validateBaseDiscounts(student.id, baseDiscounts);
       const all = baseDiscounts.find((d) => !d.groupId);
       Object.assign(dto, {
@@ -2776,6 +2805,43 @@ export class StudentsService {
           : this.startDateService.activatedAtFor(stopDate, tzGroup);
     }
 
+    // FINISHED — billing stops on the finish day, like STOPPED: every open
+    // enrollment window is closed on that date (`leftAt`, exclusive). A
+    // lesson the student already attended on/after the date stays billed:
+    // the window then closes the day after the last attended lesson.
+    const finishing =
+      status === StudentStatus.FINISHED &&
+      prevStatus !== StudentStatus.FINISHED;
+    let finishLeftAt: string | null = null;
+    if (finishing) {
+      const finishDate = body?.stopDate
+        ? dayjs(body.stopDate).format('YYYY-MM-DD')
+        : today;
+      if (finishDate !== today) {
+        await this.startDateService.assertDate(
+          finishDate,
+          'stopDate',
+          (student as any).centerId ?? null,
+          tzGroup,
+        );
+      }
+      if (finishDate > today) {
+        throw new ValidationException({
+          stopDate: "Tugatish sanasi kelajakda bo'lolmaydi",
+        });
+      }
+      const [last] = await this.studentRepo.query(
+        `SELECT TO_CHAR(MAX(a."lessonDate"), 'YYYY-MM-DD') AS "date"
+           FROM "attendance" a
+          WHERE a."studentId" = $1 AND a."lessonDate" >= $2::date
+            AND a."status" IN ('present', 'late', 'excused')`,
+        [student.id, finishDate],
+      );
+      finishLeftAt = last?.date
+        ? dayjs(last.date).add(1, 'day').format('YYYY-MM-DD')
+        : finishDate;
+    }
+
     student.status = status;
     const saved = await this.studentRepo.save(student);
 
@@ -2793,6 +2859,7 @@ export class StudentsService {
             : null,
         comment: String(body?.comment ?? '').trim() || null,
         ...(stopping ? { effectiveDate: stopDate } : {}),
+        ...(finishing && finishLeftAt ? { effectiveDate: finishLeftAt } : {}),
         ...(returning && returnFrom !== today
           ? { effectiveDate: returnFrom }
           : {}),
@@ -2808,6 +2875,28 @@ export class StudentsService {
         stopDate,
         "O'quvchi to'xtatildi",
       );
+    }
+    if (finishing && finishLeftAt) {
+      await this.enrollmentsService.closeAllForStudent(
+        saved.id,
+        finishLeftAt,
+        "O'quvchi tugatdi",
+      );
+      // Rows from the finish month on are repriced to the closed windows
+      // (paid rows too: money for unstudied lessons becomes refundable).
+      const monthsBack = Math.max(
+        1,
+        dayjs(today)
+          .startOf('month')
+          .diff(dayjs(finishLeftAt).startOf('month'), 'month') + 1,
+      );
+      await this.paymentsService
+        .recalculateOpenPaymentsForStudent(saved.id, {
+          maxMonthsBack: monthsBack,
+          includePaid: true,
+          force: true,
+        })
+        .catch(() => undefined);
     }
     // Qaytish oyi o'tgan oy bo'lsa — o'sha oydan beri qatorlar yaratiladi va
     // qayta hisoblanadi (aks holda oradagi oylar bepul qolardi).

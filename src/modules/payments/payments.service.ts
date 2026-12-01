@@ -139,7 +139,7 @@ export interface PaymentsSyncResult extends PaymentRecalcResult {
 
 export interface ResolvedDiscount {
   percent: number;
-  /** so'm/oy — faqat to'liq oylarga qo'llanadi */
+  /** so'm/oy; partial months get the billable/planned share (`amount-due.util.ts`) */
   amount: number;
   breakdown: Array<{
     percent: number;
@@ -160,6 +160,7 @@ import {
   RecalcRowAction,
   decideRecalcRowAction,
   enrolledGroupIdsSince,
+  groupRunsInMonth,
   isMoneylessPaymentRow,
 } from '@/modules/payments/payment-recalc.util';
 
@@ -3912,6 +3913,11 @@ export class PaymentsService {
   ): Promise<PaymentRecalcResult> {
     const result: PaymentRecalcResult = { updated: 0, deleted: 0, changes: [] };
     if (!payments.length) return result;
+    // Default on for every caller: a row whose month still has an enrollment
+    // window in a running group is kept at 0 instead of being deleted (and
+    // repriced in place later), so no caller can drop a row ensure would
+    // not recreate.
+    const keepEnrolledRows = opts?.keepEnrolledRows ?? true;
 
     const toSave: Payment[] = [];
     const toDeleteIds: number[] = [];
@@ -4001,8 +4007,9 @@ export class PaymentsService {
         amountPaid,
         hasReceipts: withReceipts.has(p.id),
         hasEnrollment:
-          noLessons && opts?.keepEnrolledRows && p.groupId
-            ? Boolean(
+          noLessons && keepEnrolledRows && p.groupId
+            ? groupRunsInMonth(p.group, forMonth) &&
+              Boolean(
                 (
                   await this.enrollmentsService.resolveWindowsForMonth(
                     p.studentId,
@@ -4012,7 +4019,7 @@ export class PaymentsService {
                 )?.length,
               )
             : false,
-        keepEnrolledRows: opts?.keepEnrolledRows,
+        keepEnrolledRows,
       });
       if (action === RecalcRowAction.DELETE) {
         // Keraksiz nol qator — o'chiramiz.
@@ -4188,8 +4195,12 @@ export class PaymentsService {
   private openPaymentsQuery(
     maxMonthsBack?: number,
     includePaid = false,
-    /** Pul izi yo'q 0/0 "paid" qatorlar ham (`isMoneylessPaymentRow`). */
-    includeMoneyless = false,
+    /**
+     * Pul izi yo'q 0/0 "paid" qatorlar ham (`isMoneylessPaymentRow`). On by
+     * default: a row created at 0 (100% discount, free month) must follow a
+     * later change of the discount/schedule in every recalculation (D1).
+     */
+    includeMoneyless = true,
   ) {
     const { windowStart, windowEnd } = this.openPaymentsWindow(maxMonthsBack);
     const moneyless = includeMoneyless
@@ -4244,6 +4255,24 @@ export class PaymentsService {
       })
       .getMany();
 
+    return this.recalcOpenPaymentRows(payments, { dryRun: opts?.dryRun });
+  }
+
+  /**
+   * Recalculates only the given rows (same rules as the nightly sync). Used
+   * by `scripts/payments-repair.ts` to apply the "safe" part of a dry run.
+   */
+  async recalculatePaymentsByIds(
+    ids: number[],
+    opts?: { maxMonthsBack?: number; dryRun?: boolean },
+  ): Promise<PaymentRecalcResult> {
+    if (!ids.length) return { updated: 0, deleted: 0, changes: [] };
+    this.resetBillingCaches();
+    this.joinedAtCache.clear();
+    this.enrollmentsService.clearCache();
+    const payments = await this.openPaymentsQuery(opts?.maxMonthsBack)
+      .andWhere('payments.id IN (:...ids)', { ids })
+      .getMany();
     return this.recalcOpenPaymentRows(payments, { dryRun: opts?.dryRun });
   }
 
@@ -4406,7 +4435,6 @@ export class PaymentsService {
     const payments = await this.openPaymentsQuery(
       opts?.maxMonthsBack,
       opts?.includePaid ?? false,
-      true,
     )
       .andWhere('payments.studentId = :studentId', { studentId })
       .getMany();
@@ -5461,6 +5489,7 @@ export class PaymentsService {
       lessonsBillable,
       lessonsExcused,
       discountPercent,
+      discountAmount,
       amountDue,
     } = await this.computeMonthBilling({
       student: payment.student,
@@ -5502,6 +5531,14 @@ export class PaymentsService {
       lessonsBillable,
       lessonsExcused,
       discountPercent,
+      // Same source as the list / GET /payments/:id: monthly amount and the
+      // share applied to this month's lessons.
+      discountAmountMonthly: discountAmount,
+      discountAmountApplied: proratedDiscountAmount(
+        discountAmount,
+        lessonsBillable,
+        lessonsPlanned,
+      ),
       amountDue,
       currentAmountDue: Number(payment.amountDue ?? 0),
       currentAmountPaid,
