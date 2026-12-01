@@ -306,10 +306,14 @@ export class LeadsService {
       throw new NotFoundException('Lead not found');
     }
 
-    if (!isAdmin && dto.centerId !== undefined) {
+    // The edit form always sends the lead's own centerId back; only a real
+    // move to another center is reserved for admins.
+    const centerChanged =
+      dto.centerId != null && Number(dto.centerId) !== lead.centerId;
+    if (!isAdmin && centerChanged) {
       throw new BadRequestException('centerId cannot be changed');
     }
-    if (dto.centerId !== undefined) {
+    if (centerChanged) {
       lead.centerId = await this.resolveCenterIdOrThrow(
         organizationId,
         dto.centerId,
