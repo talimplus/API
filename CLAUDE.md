@@ -314,9 +314,17 @@ amountDue = baseMonthlyFee
   Davr **foizda** (`percent`) yoki **summada** (`amount`, so'm/oy) — aynan bittasi
   (aks holda 422). `groupId` bo'lsa faqat o'sha guruh to'loviga (ikki fanda
   o'qiganga chegirma odatda arzonroq fanga); bo'sh — barcha guruhlarga.
-  Formula: `... × (1 − percent/100) − amount − manualExcludedAmount`.
-  **Summa faqat to'liq oyga** (`lessonsBillable >= lessonsPlanned`): oy o'rtasida
-  qo'shilgan/chiqqan o'quvchiga chegirma keyingi oydan. Pul tushgan oyga yangi
+  Formula (2026-11-30, `payments/amount-due.util.ts` — yagona manba):
+  `amountDue = max(0, narx × (1 − percent/100) − amount) × billable / planned − manualExcludedAmount`.
+  **Summa ham foiz kabi proporsional**: oy o'rtasida qo'shilgan/chiqqan/ko'chirilgan
+  o'quvchi chegirmaning darslar ulushini oladi (ilgari qisman oyda butunlay tashlanardi;
+  pauzali oyda esa to'liq ayirilardi — endi u ham ulushda). Kesish/yaxlitlash o'zgarmadi
+  (`round2` oxirida). O'quvchi kartasidagi chizilgan `fullAmount` (= chegirmali to'liq oy)
+  va yorliqlar (`discountAmount` summary'da, `discountAmountApplied` ro'yxatda — shu
+  qatorda ayirilgan ulush; `discountAmountMonthly` — sozlangan oylik) shu formuladan:
+  `fullAmount × billable / planned = amountDue`. PAID qatorlar odatiy qayta hisobda
+  tegilmaydi. Prod farqlari: `db/adhoc/2026-11-30-missing-payments-after-free-months.sql`
+  (2-so'rov). Pul tushgan oyga yangi
   yoki o'zgargan davr qo'yib bo'lmaydi; forma qayta yuborgan o'zgarmagan davrlar
   bu tekshiruvdan o'tkaziladi.
 - O'quvchining kabinet akkaunti (`users`, role=student) **bo'lmasligi mumkin**
@@ -351,6 +359,17 @@ amountDue = baseMonthlyFee
   - Dars qolmagan oy: pul ham, rad etilmagan **chek** ham bo'lmasa — **o'chiriladi**;
     aks holda qarz 0, to'langan pul `refundedAmount` ga.
   - Yangi qarz to'langandan kam bo'lsa farq **`refundedAmount` ga** (jimgina kesilmaydi).
+- **Qator manbasi — a'zolik oynalari, junction emas** (2026-11-30, prod student 666:
+  oktyabrda L-2→L-5→L-3 ko'chirilgan, `freeMonths` oshirilib-qaytarilgach L-2/L-5 oktyabr
+  qatorlari yo'qoldi). `ensurePaymentsForStudents` guruhlarni junction ∪ oynaga tegadigan
+  `student_group_enrollments` dan oladi (`billingGroupsForStudents`), `ensurePaymentsForGroupMembers`
+  ham. O'quvchi doirasidagi qayta hisob (`recalculateOpenPaymentsForStudent` — tekin oy, chegirma,
+  shaxsiy narx, guruhlar) qatorni **o'chirib qayta yaratmaydi**: darsi qolmagan, lekin shu oyga
+  a'zolik oynasi bor qator 0 qarz bilan qoladi (`keepEnrolledRows`) va 0/0 "paid" qator keyingi
+  hisobda yana yangilanadi. Birorta **chek** (rad etilgani ham) bor qator hech qachon o'chmaydi.
+  Sof qarorlar — `payments/payment-recalc.util.ts` (+ `.spec.ts`, jest `@/` alias tuzatildi);
+  ssenariy — `dist/src/scripts/payments-recalc-enrollments.scenario.js` (nusxa bazada, 26 tekshiruv).
+  Yo'qolgan qatorlarni topish (faqat SELECT): `db/adhoc/2026-11-30-missing-payments-after-free-months.sql`.
 - `recalcOpenPaymentRows` faqat **o'zgargan** qatorlarni yozadi; har birini
   `FOR UPDATE` bilan qulflab, o'qilgandan beri `amountPaid/refundedAmount`
   o'zgarmaganini tekshiradi (parallel tasdiqlangan chekni ustidan yozmaydi).
@@ -592,7 +611,7 @@ finished→ active
   `PaymentsService.resolveFreeWindow`; `GET /students/:id` da `freeWindow`.
   O'zgartirish eski/yangi oraliqqa pul (yoki `pending` chek) tushgan bo'lsa —
   422 `freeMonths`. Tekin qismga o'qituvchi komissiyasi yo'q (pul tushmagan),
-  summadagi chegirma chegara oyida qo'llanmaydi (to'liq oy emas).
+  summadagi chegirma chegara oyida darslar ulushida (proporsional).
 - Fan: cheklanmagan ro'yxat — `student_subjects` (migratsiya `…068`, `secondSubjectId`
   o'chirildi). DTO: `subjectIds: number[]` (birinchisi `subjectId` ga nusxa);
   faqat `subjectId` kelsa (eski front) asosiy fan almashadi, qolganlari saqlanadi.
@@ -1009,7 +1028,7 @@ Migratsiyalar `…079`, `…080` (belgi kun aniqligida, `payments.registryLesson
 - **Hisob** (`computeMonthBilling`): reestr kunlaridagi darslar `registryLessons`,
   `registryAmount = guruh narxi (shu oy, group_fee_periods) × registryLessons / planned` (tekin davr
   ularga tegmaydi). Qolgan darslar uchun o'quvchi oddiy qoida bilan to'laydi (shaxsiy narx, foiz
-  chegirma; summadagi chegirma — bo'lingan oy to'liq emas, qo'llanmaydi). Butun oy reestrda —
+  chegirma; summadagi chegirma — o'z darslari ulushida, proporsional). Butun oy reestrda —
   `amountDue = 0`, status `paid`.
 - **O'qituvchi**: komissiya asosi = `amountPaid + registryAmount` (`sumPaidForGroupMonth`,
   `splitPaidForGroupMonth`). Pul tushishini kutmaydi — qator yaratilganda/qayta hisoblanganda
@@ -1089,9 +1108,9 @@ Migratsiyalar `…079`, `…080` (belgi kun aniqligida, `payments.registryLesson
   kutilayotgan chek, parallel tasdiqlash, o'qituvchi almashuvi, pauza, shaxsiy narx,
   chegirma). Kod o'zgarsa shu holatlarni qayta tekshiring.
 
-- **Testlar ishlamaydi:** `jest` konfiguratsiyasida `@/` uchun `moduleNameMapper` yo'q —
-  26 ta suite'dan 25 tasi "Cannot find module '@/...'" bilan yiqiladi. Tuzatish uchun
-  `package.json` dagi jest bo'limiga `moduleNameMapper: { '^@/(.*)$': '<rootDir>/$1' }` kerak.
+- **Testlar:** jest `moduleNameMapper` (`@/`) 2026-11-30 da qo'shildi. Sof funksiya testlari
+  ishlaydi (`npx jest src/modules/payments/payment-recalc.util.spec.ts`); Nest'ning eski
+  avtogeneratsiya qilingan "should be defined" suite'lari DI tufayli hamon yiqiladi.
 - **Lint'da 9 ta eski xato** bor (ishlatilmagan o'zgaruvchilar, `dayjs.ts` dagi `require`).
   Yangi kod ular sonini oshirmasligi kerak.
 - `attendance.controller.spec.ts` mavjud bo'lmagan faylni import qiladi.

@@ -13,6 +13,7 @@ import {
   Brackets,
   DataSource,
   EntityManager,
+  In,
   QueryFailedError,
   Repository,
 } from 'typeorm';
@@ -149,6 +150,18 @@ export interface ResolvedDiscount {
 }
 
 import { RegistryPeriodsService } from '@/modules/registry/registry-periods.service';
+import {
+  AmountDueInput,
+  computeAmountDueParts,
+  proratedDiscountAmount,
+} from '@/modules/payments/amount-due.util';
+import {
+  EnrollmentRange,
+  RecalcRowAction,
+  decideRecalcRowAction,
+  enrolledGroupIdsSince,
+  isMoneylessPaymentRow,
+} from '@/modules/payments/payment-recalc.util';
 
 @Injectable()
 export class PaymentsService {
@@ -1082,13 +1095,19 @@ export class PaymentsService {
               groupId: p.groupId,
             });
             discountPercent = Number(percent ?? 0);
-            discountAmount = Number(amount ?? 0);
-            fullAmount = this.round2(
-              Math.max(
-                0,
-                baseMonthlyFee * (1 - Number(percent ?? 0) / 100) - amount,
-              ),
-            );
+            // `computeAmountDue` bilan bitta formula: chizilgan "asl narx" ×
+            // ulush = amountDue, yorliqdagi summa — shu qatorda amalda ayirilgani.
+            const parts = computeAmountDueParts({
+              baseMonthlyFee,
+              lessonsPlanned: Number(lessonsPlanned ?? 0),
+              lessonsBillable: Number(lessonsBillable ?? 0),
+              discountPercent,
+              discountAmount: Number(amount ?? 0),
+            });
+            fullAmount = parts.fullAmount;
+            discountAmount = lessonsPlanned
+              ? parts.discountAmountApplied
+              : Number(amount ?? 0);
           } catch {
             fullAmount = this.round2(baseMonthlyFee);
           }
@@ -1134,7 +1153,7 @@ export class PaymentsService {
           fullAmount, // proratsiyasiz to'liq oylik (chegirma bilan)
           discountPercent, // shu guruh to'loviga qo'llangan foiz
           // summadagi chegirma — umumiy to'lovdan bir marta, faqat asosiy
-          // guruh qatorida (to'liq oy bo'lsa amalda ayriladi)
+          // guruh qatorida; shu qatorda amalda ayirilgani (darslar ulushida)
           discountAmount,
           perLessonAmount, // bitta dars narxi
           isProrated, // proratsiya qilinganmi
@@ -2608,7 +2627,7 @@ export class PaymentsService {
       enrollmentWindows,
       freeWindow,
     });
-    const { lessonsPlanned, lessonsPaused } = counts;
+    const { lessonsPlanned } = counts;
     let { lessonsBillable, billableDates } = counts;
 
     let registryLessons = 0;
@@ -2682,15 +2701,14 @@ export class PaymentsService {
       personalFeeClearedFrom,
     });
 
-    // Reestr bilan bo'lingan oyda o'quvchi faqat o'z darslari uchun to'laydi
-    // (summadagi chegirma to'liq oy bo'lmagani uchun qo'llanmaydi).
+    // Reestr bilan bo'lingan oyda o'quvchi faqat o'z darslari uchun to'laydi;
+    // summadagi chegirma ham shu darslar ulushida (proporsional).
     const amountDue = this.computeAmountDue({
       baseMonthlyFee,
       lessonsPlanned,
       lessonsBillable: selfDates.length, // excused ayirilmaydi
-      lessonsPaused,
       discountPercent,
-      discountAmount: isRegistry ? 0 : discountAmount,
+      discountAmount,
       manualExcludedAmount,
     });
 
@@ -3813,41 +3831,9 @@ export class PaymentsService {
     await this.recalcOpenPaymentRows(rows, { force: true });
   }
 
-  private computeAmountDue(args: {
-    /** Shu oy uchun amaldagi narx: shaxsiy yoki guruh (`resolveBaseFeeForLessons`). */
-    baseMonthlyFee: number;
-    lessonsPlanned: number;
-    lessonsBillable: number;
-    /** Pauza sabab o'tmagan darslar — "to'liq oy" hisobiga kiradi. */
-    lessonsPaused?: number;
-    discountPercent: number;
-    /** Summadagi chegirma (so'm/oy) — faqat to'liq oyga qo'llanadi. */
-    discountAmount?: number;
-    manualExcludedAmount?: number;
-  }): number {
-    const {
-      baseMonthlyFee,
-      lessonsPlanned,
-      lessonsBillable,
-      lessonsPaused = 0,
-      discountPercent,
-      discountAmount = 0,
-      manualExcludedAmount = 0,
-    } = args;
-    if (!lessonsPlanned) return 0;
-
-    // Apply discount AFTER lesson-based prorating
-    const proratedFee = baseMonthlyFee * (lessonsBillable / lessonsPlanned);
-    const discountedFee = proratedFee * (1 - discountPercent / 100);
-    // Summadagi chegirma (masalan oyiga 20 000) faqat TO'LIQ oyga: o'quvchi oy
-    // o'rtasida qo'shilgan (yoki chiqqan) bo'lsa, chegirma keyingi oydan boshlanadi.
-    // Guruh pauzasi o'quvchini "oy o'rtasida qo'shilgan" qilmaydi.
-    const fullMonth = lessonsBillable + lessonsPaused >= lessonsPlanned;
-    const amountOff = fullMonth ? Math.max(0, Number(discountAmount)) : 0;
-    // Reception qo'lda chiqarib tashlagan summani oxirida ayiramiz.
-    const finalFee =
-      discountedFee - amountOff - Math.max(0, Number(manualExcludedAmount));
-    return this.round2(Math.max(0, finalFee));
+  /** Formula — `amount-due.util.ts` (summadagi chegirma ham proporsional). */
+  private computeAmountDue(args: AmountDueInput): number {
+    return computeAmountDueParts(args).amountDue;
   }
 
   /**
@@ -3884,15 +3870,16 @@ export class PaymentsService {
    * Bunday qator HECH QACHON o'chirilmaydi: chek `ON DELETE CASCADE` bilan
    * birga o'chib ketardi va xodim qabul qilgan naqd pulning izi qolmasdi.
    */
+  /**
+   * Birorta cheki (rad etilgani ham) bor qatorlar. `payment_receipts` FK
+   * `ON DELETE CASCADE` — qator o'chsa rad etilgan chek tarixi ham yo'qolardi.
+   */
   private async paymentIdsWithReceipts(ids: number[]): Promise<Set<number>> {
     if (!ids.length) return new Set();
     const rows = await this.receiptRepo
       .createQueryBuilder('r')
       .select('DISTINCT r.paymentId', 'paymentId')
       .where('r.paymentId IN (:...ids)', { ids })
-      .andWhere('r.status != :rejected', {
-        rejected: PaymentReceiptStatus.REJECTED,
-      })
       .getRawMany<{ paymentId: number }>();
     return new Set(rows.map((r) => Number(r.paymentId)));
   }
@@ -3911,7 +3898,17 @@ export class PaymentsService {
    */
   private async recalcOpenPaymentRows(
     payments: Payment[],
-    opts?: { force?: boolean; dryRun?: boolean },
+    opts?: {
+      force?: boolean;
+      dryRun?: boolean;
+      /**
+       * Dars qolmagan, lekin shu oyga a'zolik oynasi bor qator o'chirilmaydi
+       * (qarz 0 bo'lib qoladi). O'quvchi profili o'zgarishlari (tekin oy,
+       * chegirma) uchun: parametr qaytarilganda o'sha qatorning o'zi
+       * (`id`, `invoiceNo`, cheklar bilan) yangilanadi, qayta yaratilmaydi.
+       */
+      keepEnrolledRows?: boolean;
+    },
   ): Promise<PaymentRecalcResult> {
     const result: PaymentRecalcResult = { updated: 0, deleted: 0, changes: [] };
     if (!payments.length) return result;
@@ -3984,8 +3981,10 @@ export class PaymentsService {
       const wasPaid = p.status === PaymentStatus.PAID;
       // Reestr qatori (0/0 "paid") har doim yangilanadi: o'qituvchi ulushi
       // (`registryAmount`) darslar/narx bilan o'zgaradi, belgi olinsa qarz paydo bo'ladi.
+      // Pul izi yo'q 0/0 qator ham (tekin oy qisqardi — yana qarz bo'ladi).
       if (
         wasPaid &&
+        !isMoneylessPaymentRow(p) &&
         !p.isRegistry &&
         !isRegistry &&
         !opts?.force &&
@@ -3997,7 +3996,25 @@ export class PaymentsService {
       const amountPaid = Number(p.amountPaid ?? 0);
       const noLessons = !lessonsPlanned || !lessonsBillable;
 
-      if (noLessons && amountPaid === 0 && !withReceipts.has(p.id)) {
+      const action = decideRecalcRowAction({
+        noLessons,
+        amountPaid,
+        hasReceipts: withReceipts.has(p.id),
+        hasEnrollment:
+          noLessons && opts?.keepEnrolledRows && p.groupId
+            ? Boolean(
+                (
+                  await this.enrollmentsService.resolveWindowsForMonth(
+                    p.studentId,
+                    p.groupId,
+                    forMonth,
+                  )
+                )?.length,
+              )
+            : false,
+        keepEnrolledRows: opts?.keepEnrolledRows,
+      });
+      if (action === RecalcRowAction.DELETE) {
         // Keraksiz nol qator — o'chiramiz.
         toDeleteIds.push(p.id);
         result.changes.push({
@@ -4082,8 +4099,7 @@ export class PaymentsService {
         .andWhere('"amountPaid" = 0')
         .andWhere(
           `NOT EXISTS (SELECT 1 FROM payment_receipts r
-                        WHERE r."paymentId" = payments.id AND r.status != :rejected)`,
-          { rejected: PaymentReceiptStatus.REJECTED },
+                        WHERE r."paymentId" = payments.id)`,
         )
         .execute();
     }
@@ -4169,8 +4185,18 @@ export class PaymentsService {
     };
   }
 
-  private openPaymentsQuery(maxMonthsBack?: number, includePaid = false) {
+  private openPaymentsQuery(
+    maxMonthsBack?: number,
+    includePaid = false,
+    /** Pul izi yo'q 0/0 "paid" qatorlar ham (`isMoneylessPaymentRow`). */
+    includeMoneyless = false,
+  ) {
     const { windowStart, windowEnd } = this.openPaymentsWindow(maxMonthsBack);
+    const moneyless = includeMoneyless
+      ? ` OR (payments.amountDue = 0 AND payments.amountPaid = 0
+              AND payments.refundedAmount = 0 AND payments.transferredOutAmount = 0
+              AND payments.creditAmount = 0)`
+      : '';
     return (
       this.paymentRepo
         .createQueryBuilder('payments')
@@ -4182,7 +4208,7 @@ export class PaymentsService {
         .where(
           includePaid
             ? '1=1'
-            : '(payments.status != :paid OR payments.isRegistry = true)',
+            : `(payments.status != :paid OR payments.isRegistry = true${moneyless})`,
           { paid: PaymentStatus.PAID },
         )
         .andWhere('payments.forMonth BETWEEN :windowStart AND :windowEnd', {
@@ -4253,23 +4279,43 @@ export class PaymentsService {
     await this.recalcOpenPaymentRows(payments, { force: opts?.force });
   }
 
-  /** Guruhning FAOL a'zolari uchun faqat SHU guruhdagi yetishmagan qatorlar. */
+  /**
+   * Guruhning FAOL o'quvchilari uchun faqat SHU guruhdagi yetishmagan qatorlar.
+   * O'quvchilar junction'dan VA a'zolik oynalaridan olinadi: oy ichida
+   * boshqa guruhga ko'chirilgan o'quvchining shu guruhdagi oyi ham tiklanadi
+   * (masalan butun oyni yopgan pauza o'chirilganda).
+   */
   private async ensurePaymentsForGroupMembers(
     groupId: number,
     maxMonthsBack: number,
   ): Promise<void> {
+    const since = dayjs()
+      .startOf('month')
+      .subtract(Math.max(1, maxMonthsBack) - 1, 'month')
+      .format('YYYY-MM-01');
     const students = await this.studentRepo
       .createQueryBuilder('student')
-      .innerJoinAndSelect('student.groups', 'group', 'group.id = :groupId', {
+      .leftJoinAndSelect('student.groups', 'group', 'group.id = :groupId', {
         groupId,
       })
       .leftJoinAndSelect('group.schedules', 'schedule')
       .leftJoinAndSelect('student.center', 'center')
       .where('student.status = :status', { status: StudentStatus.ACTIVE })
+      .andWhere(
+        new Brackets((qb) =>
+          qb.where('group.id IS NOT NULL').orWhere(
+            `EXISTS (SELECT 1 FROM student_group_enrollments e
+                      WHERE e."studentId" = student.id AND e."groupId" = :groupId
+                        AND (e."leftAt" IS NULL OR e."leftAt" > :since))`,
+            { groupId, since },
+          ),
+        ),
+      )
       .getMany();
     await this.ensurePaymentsForStudents(students, {
       onlyCurrentMonth: false,
       maxMonthsBack,
+      groupIds: [groupId],
     });
   }
 
@@ -4339,8 +4385,15 @@ export class PaymentsService {
   }
 
   /**
-   * Recalculate open payments for a specific student (used when discount
-   * periods or the student's groups change). PAID payments are never modified.
+   * O'quvchining ochiq qatorlarini qayta hisoblaydi (tekin oy, chegirma,
+   * shaxsiy narx, guruhlar o'zgarganda). Pul tushgan PAID qatorlar tegilmaydi.
+   *
+   * Qatorlar O'CHIRIB QAYTA YARATILMAYDI: mavjud qatorning o'zi yangilanadi
+   * (`id`, `amountPaid`, `refundedAmount`, `transferredOutAmount`,
+   * `manualExcluded*`, `invoiceNo`, cheklar saqlanadi). Dars qolmagan qator
+   * faqat shu oyga a'zolik oynasi umuman bo'lmasa va cheki yo'q bo'lsa o'chadi
+   * (`keepEnrolledRows`); aks holda qarz 0 bo'lib qoladi va 0/0 qator keyingi
+   * hisobda yana yangilanadi (`includeMoneyless`).
    */
   async recalculateOpenPaymentsForStudent(
     studentId: number,
@@ -4353,11 +4406,15 @@ export class PaymentsService {
     const payments = await this.openPaymentsQuery(
       opts?.maxMonthsBack,
       opts?.includePaid ?? false,
+      true,
     )
       .andWhere('payments.studentId = :studentId', { studentId })
       .getMany();
 
-    await this.recalcOpenPaymentRows(payments, { force: opts?.force });
+    await this.recalcOpenPaymentRows(payments, {
+      force: opts?.force,
+      keepEnrolledRows: true,
+    });
   }
 
   /**
@@ -4445,6 +4502,71 @@ export class PaymentsService {
     }
   }
 
+  /**
+   * Har bir o'quvchi uchun qator yaratiladigan guruhlar: junction'dagi hozirgi
+   * guruhlar + `fromMonth` dan keyingi oylarga tegadigan BARCHA a'zolik
+   * oynalari guruhlari (oy ichida ko'chirilgan/chiqqan guruhlar ham).
+   *
+   * Ilgari faqat junction o'qilardi: oy ichida A→B→C ko'chirilgan o'quvchida
+   * A va B dagi qator biror sabab bilan o'chsa (masalan oy vaqtincha to'liq
+   * tekin bo'lib qoldi), u hech qachon qayta yaratilmasdi (student 666).
+   * Oyna tashqarisidagi oylar uchun `computeMonthBilling` billable = 0 beradi —
+   * ular uchun qator yaratilmaydi.
+   */
+  private async billingGroupsForStudents(
+    students: Student[],
+    fromMonth: string | null,
+    onlyGroupIds?: number[],
+  ): Promise<Map<number, Group[]>> {
+    const result = new Map<number, Group[]>();
+    const allow = (id: number) => !onlyGroupIds || onlyGroupIds.includes(id);
+    for (const s of students) {
+      result.set(
+        s.id,
+        (s.groups ?? []).filter((g) => g?.id && allow(g.id)),
+      );
+    }
+
+    const rows: (EnrollmentRange & { studentId: number })[] =
+      await this.dataSource.query(
+        `SELECT "studentId", "groupId",
+                TO_CHAR("joinedAt", 'YYYY-MM-DD') AS "joinedAt",
+                TO_CHAR("leftAt", 'YYYY-MM-DD') AS "leftAt"
+           FROM "student_group_enrollments"
+          WHERE "studentId" = ANY($1::int[])`,
+        [students.map((s) => s.id)],
+      );
+    const byStudent = new Map<number, EnrollmentRange[]>();
+    for (const r of rows) {
+      const sid = Number(r.studentId);
+      byStudent.set(sid, [...(byStudent.get(sid) ?? []), r]);
+    }
+
+    const missing = new Map<number, number[]>(); // studentId -> groupIds
+    for (const s of students) {
+      const have = new Set((result.get(s.id) ?? []).map((g) => g.id));
+      const extra = enrolledGroupIdsSince(
+        byStudent.get(s.id) ?? [],
+        fromMonth,
+      ).filter((gid) => !have.has(gid) && allow(gid));
+      if (extra.length) missing.set(s.id, extra);
+    }
+    if (!missing.size) return result;
+
+    const groups = await this.dataSource.getRepository(Group).find({
+      where: { id: In([...new Set([...missing.values()].flat())]) },
+      relations: ['schedules'],
+    });
+    const groupById = new Map(groups.map((g) => [g.id, g]));
+    for (const [sid, gids] of missing) {
+      const extra = gids
+        .map((gid) => groupById.get(gid))
+        .filter((g): g is Group => Boolean(g));
+      result.set(sid, [...(result.get(sid) ?? []), ...extra]);
+    }
+    return result;
+  }
+
   /** Yetishmagan qatorlarni yaratadi; yaratilganlar kalitini qaytaradi. */
   private async ensurePaymentsForStudents(
     students: Student[],
@@ -4452,6 +4574,8 @@ export class PaymentsService {
       onlyCurrentMonth: boolean;
       maxMonthsBack?: number;
       dryRun?: boolean;
+      /** Berilsa faqat shu guruhlar (junction ham, a'zolik oynalari ham). */
+      groupIds?: number[];
     },
   ): Promise<string[]> {
     if (!students.length) return [];
@@ -4459,11 +4583,25 @@ export class PaymentsService {
     this.joinedAtCache.clear();
     this.enrollmentsService.clearCache();
 
+    const currentMonth = dayjs().startOf('month');
+    const fromMonth = opts.onlyCurrentMonth
+      ? currentMonth.format('YYYY-MM-01')
+      : opts.maxMonthsBack && opts.maxMonthsBack > 0
+        ? currentMonth
+            .subtract(opts.maxMonthsBack - 1, 'month')
+            .format('YYYY-MM-01')
+        : null;
+    const groupsByStudent = await this.billingGroupsForStudents(
+      students,
+      fromMonth,
+      opts.groupIds,
+    );
+
     const studentIds = students.map((s) => s.id);
     const groupIds = Array.from(
       new Set(
-        students
-          .flatMap((s) => s.groups ?? [])
+        [...groupsByStudent.values()]
+          .flat()
           .map((g) => g?.id)
           .filter((id): id is number => typeof id === 'number'),
       ),
@@ -4497,7 +4635,7 @@ export class PaymentsService {
     const toCreate: Partial<Payment>[] = [];
 
     for (const student of students) {
-      for (const group of student.groups ?? []) {
+      for (const group of groupsByStudent.get(student.id) ?? []) {
         if (!group?.id) continue;
         if (!group.schedules?.length) continue; // no schedule => no lesson plan => skip
 
@@ -4979,7 +5117,13 @@ export class PaymentsService {
           hasPendingReceipt: pending.pendingReceiptsCount > 0,
           pendingReceiptsCount: pending.pendingReceiptsCount,
           discountPercentApplied: discount.percent,
-          discountAmountApplied: discount.amount,
+          // Shu qatorda amalda ayirilgani (darslar ulushida) — amountDue bilan bir manba.
+          discountAmountApplied: proratedDiscountAmount(
+            discount.amount,
+            p.lessonsBillable,
+            p.lessonsPlanned,
+          ),
+          discountAmountMonthly: discount.amount,
           discountBreakdown: discount.breakdown,
           lessonsPlanned: p.lessonsPlanned ?? 0,
           lessonsBillable: p.lessonsBillable ?? 0,
@@ -5518,7 +5662,12 @@ export class PaymentsService {
       hasPendingReceipt: pendingReceiptsCount > 0,
       pendingReceiptsCount,
       discountPercentApplied: discount.percent,
-      discountAmountApplied: discount.amount,
+      discountAmountApplied: proratedDiscountAmount(
+        discount.amount,
+        (payment as any).lessonsBillable,
+        (payment as any).lessonsPlanned,
+      ),
+      discountAmountMonthly: discount.amount,
       discountBreakdown: discount.breakdown,
       lessonsPlanned: (payment as any).lessonsPlanned ?? 0,
       lessonsBillable: (payment as any).lessonsBillable ?? 0,
