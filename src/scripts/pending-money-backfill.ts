@@ -416,14 +416,10 @@ async function main() {
   for (const studentId of students) {
     await payments.applyStudentCredit(studentId);
   }
-  // Ustama: ta'sirlangan (guruh, oy) juftliklari — ketma-ket.
-  const after = await load(ds);
-  const keys = new Set<string>();
-  for (const p of after) {
-    const b = before.get(p.id);
-    if (p.groupId && b && b.paid !== p.paid)
-      keys.add(`${p.groupId}|${p.forMonth}`);
-  }
+  // Ustama: rejada to'langan puli o'zgargan (guruh, oy) juftliklari —
+  // ketma-ket. Qayta `load()` qilinmaydi: tuzatilgan o'quvchilar endi uning
+  // filtriga tushmaydi (2026-12-05 prod: ustama faqat 3 ustozda yangilangan edi).
+  const keys = [...deltas].filter(([, d]) => d).map(([key]) => key);
   for (const key of keys) {
     const [gid, month] = key.split('|');
     await payments.recalcTeacherEarningsForGroupMonth(Number(gid), month);
