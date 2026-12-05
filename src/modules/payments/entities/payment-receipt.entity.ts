@@ -103,6 +103,14 @@ export class PaymentReceipt {
   @Column({ type: 'numeric', precision: 14, scale: 2, nullable: true })
   receiverCommissionAmountSnapshot?: number | null;
 
+  /**
+   * Ko'chirish cheki (`transferFromPaymentId`) uchun: manbada hali TASDIQLANMAGAN
+   * puldan kelgan qism. O'quvchi uchun bu pul to'langan, ustoz ustamasiga esa
+   * manba chek tasdiqlangandagina kiradi (`payments/paid-money.ts`).
+   */
+  @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
+  unconfirmedAmount: number;
+
   @ManyToOne(() => User, { onDelete: 'SET NULL', nullable: true })
   @JoinColumn({ name: 'receivedById' })
   receivedBy?: User | null;

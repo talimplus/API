@@ -143,6 +143,8 @@ async function load(ds: DataSource): Promise<Pay[]> {
 function plan(rows: Pay[]) {
   const before = new Map(rows.map((p) => [p.id, snap(p)]));
   const missingById = new Map<number, number>();
+  /** Qatordagi tasdiqlanmagan (pending) pul — ustoz ustamasiga kirmaydi. */
+  const unconfirmed = new Map<number, number>();
   const autoById = new Map<number, number>();
   const suspicious: Pay[] = [];
 
@@ -153,6 +155,7 @@ function plan(rows: Pay[]) {
     );
     if (missing <= 0.009) continue;
     missingById.set(p.id, missing);
+    unconfirmed.set(p.id, missing);
     const next = round2(p.paid + missing);
     p.paid = Math.min(next, p.due);
     p.credit = round2(p.credit + (next - p.paid));
@@ -198,13 +201,23 @@ function plan(rows: Pay[]) {
         const chunk = round2(Math.min(gap, source.credit));
         source.credit = round2(source.credit - chunk);
         source.moved = round2(source.moved + chunk);
+        // Tasdiqlanmagan pul birinchi bo'lib o'tadi (createTransferReceipt).
+        const u = Math.min(chunk, unconfirmed.get(source.id) ?? 0);
+        unconfirmed.set(
+          source.id,
+          round2((unconfirmed.get(source.id) ?? 0) - u),
+        );
+        unconfirmed.set(t.id, round2((unconfirmed.get(t.id) ?? 0) + u));
         t.paid = round2(t.paid + chunk);
         t.status = paymentStatusFor(t.paid, t.due);
         transfers.push({ from: source.id, to: t.id, amount: chunk });
       }
     }
   }
-  return { before, missingById, autoById, suspicious, transfers };
+  /** Ustama bazasi: to'langan pulning tasdiqlangan qismi. */
+  const confirmedOf = (p: Pay) =>
+    round2(p.paid - Math.min(p.paid, unconfirmed.get(p.id) ?? 0));
+  return { before, missingById, autoById, suspicious, transfers, confirmedOf };
 }
 
 const money = (n: number) =>
@@ -268,7 +281,8 @@ async function main() {
   const payments = app.get(PaymentsService);
 
   const rows = await load(ds);
-  const { before, missingById, autoById, suspicious, transfers } = plan(rows);
+  const { before, missingById, autoById, suspicious, transfers, confirmedOf } =
+    plan(rows);
   const changed = rows.filter((p) => {
     const b = before.get(p.id)!;
     return JSON.stringify(b) !== JSON.stringify(snap(p));
@@ -343,7 +357,8 @@ async function main() {
     const key = `${p.groupId}|${p.forMonth}`;
     deltas.set(
       key,
-      round2((deltas.get(key) ?? 0) + p.paid - before.get(p.id)!.paid),
+      // Eski qatorlarda tasdiqlanmagan pul `amountPaid` ga kirmagan edi.
+      round2((deltas.get(key) ?? 0) + confirmedOf(p) - before.get(p.id)!.paid),
     );
   }
   const est = await teacherDeltas(app, ds, deltas);

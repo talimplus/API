@@ -1,3 +1,4 @@
+import { confirmedPaidSql } from '@/modules/payments/paid-money';
 import { isSalaryFrozen } from '@/modules/staff-salaries/salary-math';
 import {
   BadRequestException,
@@ -327,12 +328,13 @@ export class TeacherEarningsService {
     source: 'all' | 'registry' = 'all',
   ): Promise<number> {
     // Reestr qatori: o'quvchidan pul yo'q, foiz `registryAmount` dan (davlat to'laydi).
+    // O'quvchi puli — faqat TASDIQLANGAN qismi (`payments/paid-money.ts`).
     const raw = await this.paymentRepo
       .createQueryBuilder('p')
       .select(
         source === 'registry'
           ? 'COALESCE(SUM(p.registryAmount), 0)'
-          : 'COALESCE(SUM(p.amountPaid + p.registryAmount), 0)',
+          : `COALESCE(SUM(${confirmedPaidSql('p')} + p.registryAmount), 0)`,
         'sum',
       )
       .where('p.groupId = :groupId', { groupId })
@@ -343,6 +345,19 @@ export class TeacherEarningsService {
       .andWhere('(p.amountPaid > 0 OR p.registryAmount > 0)')
       .getRawOne<{ sum: string }>();
     return Number(raw?.sum ?? 0);
+  }
+
+  /** To'lov qatorlarining TASDIQLANGAN to'langan puli (ustama bazasi). */
+  private async confirmedPaidByPayment(
+    ids: number[],
+  ): Promise<Map<number, number>> {
+    if (!ids.length) return new Map();
+    const rows: { id: number; c: string }[] = await this.paymentRepo.query(
+      `SELECT p.id, ${confirmedPaidSql('p')} AS c
+         FROM payments p WHERE p.id = ANY($1::int[])`,
+      [ids],
+    );
+    return new Map(rows.map((r) => [Number(r.id), Number(r.c ?? 0)]));
   }
 
   /** Oy o'rtasida o'qituvchi almashgan guruh: har bir to'lovni darslar bo'yicha bo'lamiz. */
@@ -364,6 +379,9 @@ export class TeacherEarningsService {
       .andWhere('(p.amountPaid > 0 OR p.registryAmount > 0)')
       .getMany();
     if (!payments.length) return 0;
+    const confirmed = await this.confirmedPaidByPayment(
+      payments.map((p) => p.id),
+    );
 
     const fractions = await this.lessonFractions(
       groupId,
@@ -374,7 +392,7 @@ export class TeacherEarningsService {
     let sum = 0;
     payments.forEach((p, i) => {
       const amount =
-        (source === 'registry' ? 0 : Number(p.amountPaid ?? 0)) +
+        (source === 'registry' ? 0 : (confirmed.get(p.id) ?? 0)) +
         Number(p.registryAmount ?? 0);
       sum += amount * (fractions[i].get(teacherId) ?? 0);
     });

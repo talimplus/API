@@ -14,11 +14,17 @@ import { PaymentReceiptStatus } from '@/modules/payments/entities/payment-receip
  *    puli (minus boshqa joyga o'tgan / kredit / qaytarilgan qism). U chek
  *    yozilganda darhol oshadi, chek rad etilganda kamayadi; tasdiqlash pulga
  *    TEGMAYDI.
- *  - Qarz, status, ko'chirish, qayta hisob, ustoz ustamasi, hisobotlar,
- *    Telegram — hammasi faqat `amountPaid` ni o'qiydi. Kutilayotgan chekni
- *    qarzdan alohida ayirish TAQIQLANADI (ikki marta ayiriladi).
- *  - Kutilayotgan chek summasi faqat KO'RINISH uchun: "shundan tasdiq
- *    kutilmoqda" — `splitPaidForView` / `pendingPartSql`.
+ *  - O'QUVCHI hisobi (qarz, status, ko'chirish, qayta hisob, ortiqcha pul,
+ *    Telegram) faqat `amountPaid` ni o'qiydi. Kutilayotgan chekni qarzdan
+ *    alohida ayirish TAQIQLANADI (ikki marta ayiriladi).
+ *  - USTOZ ustamasi esa avvalgidek faqat TASDIQLANGAN puldan (markaz egasi,
+ *    2026-12-05): `amountPaid − tasdiqlanmagan qism` (`confirmedPaidSql`).
+ *    Tasdiqlanganda ustama o'sha oy oyligiga qayta hisoblanadi.
+ *  - Tasdiqlanmagan qism ko'chirish/kredit cheki bilan boshqa qatorga o'tsa,
+ *    o'sha chekning `unconfirmedAmount` i bilan birga o'tadi; manba chek
+ *    tasdiqlanganda `PaymentsService.syncUnconfirmed` uni 0 qiladi.
+ *  - Ko'rinishda ham ("shundan tasdiq kutilmoqda") shu qism —
+ *    `splitPaidForView` / `pendingPartSql`.
  */
 export const COUNTED_RECEIPT_STATUSES: PaymentReceiptStatus[] = [
   PaymentReceiptStatus.PENDING,
@@ -51,12 +57,30 @@ export function splitPaidForView(
 }
 
 /**
- * SQL: qatordagi to'langan pulning hali tasdiq kutayotgan qismi
- * (`LEAST(amountPaid, pending cheklar)`). Faqat KO'RINISH uchun —
- * qarzdan ayirilmaydi. `alias` — payments jadvali aliasi.
+ * SQL: qatordagi tasdiqlanmagan pul (cheklanmagan): shu qatorning pending
+ * cheklari + boshqa qatordan kelgan tasdiqlanmagan pul − bu qatordan boshqa
+ * qatorga o'tkazilgan tasdiqlanmagan pul. `alias` — payments jadvali aliasi.
+ */
+export function unconfirmedRawSql(alias = 'p'): string {
+  return `((SELECT COALESCE(SUM(pr.amount), 0) FROM payment_receipts pr
+       WHERE pr."paymentId" = ${alias}.id AND pr.status = 'pending')
+   + (SELECT COALESCE(SUM(pr."unconfirmedAmount"), 0) FROM payment_receipts pr
+       WHERE pr."paymentId" = ${alias}.id AND pr.status <> 'rejected'
+         AND pr."transferFromPaymentId" IS NOT NULL)
+   - (SELECT COALESCE(SUM(pr."unconfirmedAmount"), 0) FROM payment_receipts pr
+       WHERE pr."transferFromPaymentId" = ${alias}.id AND pr.status <> 'rejected'))`;
+}
+
+/**
+ * SQL: qatordagi to'langan pulning hali tasdiqlanmagan qismi
+ * (`amountPaid` dan oshmaydi). O'quvchi qarzidan AYIRILMAYDI — faqat ko'rinish
+ * ("tasdiq kutilmoqda") va ustoz ustamasi uchun.
  */
 export function pendingPartSql(alias = 'p'): string {
-  return `LEAST(${alias}."amountPaid", (SELECT COALESCE(SUM(pr.amount), 0)
-      FROM payment_receipts pr
-     WHERE pr."paymentId" = ${alias}.id AND pr.status = 'pending'))`;
+  return `LEAST(${alias}."amountPaid", GREATEST(0, ${unconfirmedRawSql(alias)}))`;
+}
+
+/** SQL: qatordagi TASDIQLANGAN to'langan pul — ustoz ustamasi shundan. */
+export function confirmedPaidSql(alias = 'p'): string {
+  return `(${alias}."amountPaid" - ${pendingPartSql(alias)})`;
 }

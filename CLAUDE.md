@@ -348,7 +348,12 @@ amountDue = max(0, baseMonthlyFee * (1 - discountPercent / 100) - discountAmount
   (`pending` + `confirmed`) cheklar puli; chek yaratilganda darhol oshadi, status
   yangilanadi. Tasdiqlash (`pending → confirmed`) — faqat ichki nazorat ("rahbar
   kassadagi pulni oldi"): qarz, status, ko'chirish, ustama, ortiqcha pulga
-  TEGMAYDI. Rad etish pulni qaytarib oladi (`removeReceivedMoneyInTx`: kredit →
+  TEGMAYDI (o'quvchi tomonida). **USTOZ USTAMASI esa avvalgidek faqat TASDIQLANGAN
+  puldan** (`confirmedPaidSql` = `amountPaid − tasdiqlanmagan qism`); tasdiqlanganda
+  shu qator va undan o'tkazilgan qatorlar ustamasi qayta hisoblanadi. Ko'chirish/kredit
+  cheki manbadagi tasdiqlanmagan pulni `payment_receipts.unconfirmedAmount` bilan olib
+  o'tadi (avval tasdiqlanmagan qism chiqadi; `syncUnconfirmed` tasdiq/rad etishda
+  zanjir bo'ylab yangilaydi, migratsiya `…083`). Rad etish pulni qaytarib oladi (`removeReceivedMoneyInTx`: kredit →
   `amountPaid` → shu qatordan o'tkazilgan cheklar rad etilib, o'sha qatordan ham →
   `refundedAmount`), ustama qayta hisoblanadi. Kutilayotgan chekni qarzdan
   ALOHIDA AYIRISH TAQIQLANADI (ikki marta ayiriladi). Ko'rinish o'zgarmagan:
@@ -496,10 +501,11 @@ iyun oyligi iyunda turadi, pul iyulda berilsa ham. Ilgari bu to'lov oyi edi (iyu
 - `teacher_monthly_earnings` (unique: teacher+forMonth):
   `totalEarning = baseSalarySnapshot + commissionAmount + carryOverCommission`.
   Komissiya — shu oy uchun o'quvchilardan **tushgan pul** (PAID + PARTIAL `amountPaid`) × foiz.
-  `amountPaid` tasdiq kutayotgan chekni ham o'z ichiga oladi (2026-12-05) — ustama chek
-  yozilganda oshadi, rad etilsa qayta hisoblanadi. Prognozda `estimate = calculated +
-  to'lanmagan ulushi` (kutilayotgani `calculated` ichida); "tasdiqlash kutilmoqda /
-  hali to'lanmagan" ajratmasi ko'rinish uchun qoladi. Menejer/qabulxonaning o'z
+  2026-12-05 dan `amountPaid` tasdiq kutayotgan chekni ham o'z ichiga oladi, lekin ustama
+  bazasi — faqat TASDIQLANGAN qism (`confirmedPaidSql`, markaz egasi: "tasdiqlanmagan pul
+  faqat o'quvchi hisobida to'langan"). Tasdiqlanganda ustama qayta hisoblanadi (oylik
+  berilgan bo'lsa — "kech tushgan pul" qoidasi). Prognoz: `estimate = calculated +
+  kutilmoqda + to'lanmagan` ulushlari. Menejer/qabulxonaning o'z
   komissiyasi esa TASDIQLANGAN cheklardan (topshirmagan pulga ulush yo'q).
 - **Har to'lovda qayta hisoblanadi** (`triggerTeacherEarningsRecalcForPayment`, fire-and-forget).
   Joriy oy o'quvchilar to'lagan sari o'sib boradi; kelajak oyga oldindan to'lov o'sha oy

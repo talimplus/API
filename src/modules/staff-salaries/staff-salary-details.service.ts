@@ -156,8 +156,8 @@ export class StaffSalaryDetailsService {
                     COUNT(DISTINCT p."studentId")::int AS "students",
                     COALESCE(SUM(p."amountDue"), 0) AS "due",
                     -- amountPaid tasdiq kutayotgan pulni ham o'z ichiga oladi
-                    -- (payments/paid-money.ts) va ustama undan hisoblangan.
-                    -- Ko'rinish uchun ikkiga ajratiladi: tasdiqlangan / kutilmoqda.
+                    -- (payments/paid-money.ts); ustama faqat tasdiqlangan
+                    -- qismdan — kutilayotgani alohida ulush.
                     COALESCE(SUM(p."amountPaid" - ${PENDING}), 0) AS "paid",
                     COALESCE(SUM(p."registryAmount"), 0) AS "registry",
                     COALESCE(SUM(${PENDING}), 0) AS "pending",
@@ -219,11 +219,10 @@ export class StaffSalaryDetailsService {
       totals,
       shares,
       /**
-       * Hammasi to'lansa taxminan: hisoblangan + to'lanmagan ulushi. Tasdiq
-       * kutayotgan pul ulushi `calculated` ning ichida (pul olingan zahoti
-       * ustamaga kiradi) — ikkinchi marta qo'shilmaydi.
+       * Hammasi to'lansa taxminan: hisoblangan + kutilayotgan + to'lanmagan
+       * ulushi (ustama faqat tasdiqlangan puldan — kutilayotgani hali ichida emas).
        */
-      estimate: round2(calculated + shares.unpaid),
+      estimate: round2(calculated + shares.pending + shares.unpaid),
       advanceGiven,
       paidAmount: money.paidAmount,
       /** Shu oy uchun berilgan avans (+ jarima, berilgan pul) oylikdan shuncha ko'p. */

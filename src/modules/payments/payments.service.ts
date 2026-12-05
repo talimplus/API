@@ -9,7 +9,10 @@ import {
   PaymentStatus,
 } from '@/modules/payments/entities/payment.entity';
 import { InjectRepository } from '@nestjs/typeorm';
-import { splitPaidForView } from '@/modules/payments/paid-money';
+import {
+  splitPaidForView,
+  unconfirmedRawSql,
+} from '@/modules/payments/paid-money';
 import {
   Brackets,
   DataSource,
@@ -558,6 +561,16 @@ export class PaymentsService {
       };
     }
 
+    // O'quvchi hisobi o'zgarmaydi, ustoz ustamasi esa endi bu pulni oladi:
+    // shu qator va undan tasdiqlanmagan pul o'tgan qatorlar qayta hisoblanadi.
+    const touched = new Set<number>([tx.receipt.paymentId]);
+    await this.syncUnconfirmed(tx.receipt.paymentId, touched);
+    for (const id of touched) {
+      void this.triggerTeacherEarningsRecalcForPayment(id).catch(
+        () => undefined,
+      );
+    }
+
     const check = await this.buildCheckFromReceipt(tx.receipt.id);
     this.notifyParents(tx.receipt.id, 'confirmed');
 
@@ -618,6 +631,9 @@ export class PaymentsService {
       return saved;
     });
 
+    // Rad etilgan pul tasdiqlanmagan edi: undan o'tkazilgan cheklardagi
+    // "tasdiqlanmagan" qismni ham qayta taqsimlaymiz.
+    for (const id of [...affected]) await this.syncUnconfirmed(id, affected);
     await this.afterMoneyRemoved(affected);
 
     // Ota-onaga "pul qabul qilindi" xabari ketgan bo'lishi mumkin — tuzatib
@@ -625,6 +641,52 @@ export class PaymentsService {
     this.notifyParents(savedReceipt.id, 'rejected');
 
     return { receipt: savedReceipt };
+  }
+
+  /**
+   * Qatordan boshqa qatorlarga o'tkazilgan cheklarning `unconfirmedAmount` ini
+   * qayta taqsimlaydi: qatordagi tasdiqlanmagan pul (pending cheklar + kelgan
+   * tasdiqlanmagan pul) eskisidan boshlab chiqqan cheklarga beriladi. Chek
+   * tasdiqlanganda / rad etilganda chaqiriladi; o'zgargan qatorlar `touched` ga
+   * qo'shiladi (zanjir bo'ylab, ustama qayta hisoblash uchun).
+   */
+  private async syncUnconfirmed(
+    paymentId: number,
+    touched: Set<number>,
+    depth = 0,
+  ): Promise<void> {
+    if (depth > 20) return;
+    const [row] = await this.dataSource.query(
+      `SELECT (SELECT COALESCE(SUM(amount), 0) FROM payment_receipts
+                WHERE "paymentId" = $1 AND status = 'pending')
+            + (SELECT COALESCE(SUM("unconfirmedAmount"), 0) FROM payment_receipts
+                WHERE "paymentId" = $1 AND status <> 'rejected'
+                  AND "transferFromPaymentId" IS NOT NULL) AS u`,
+      [paymentId],
+    );
+    let left = Number(row?.u ?? 0);
+    const outgoing: {
+      id: number;
+      paymentId: number;
+      amount: string;
+      unconfirmedAmount: string;
+    }[] = await this.dataSource.query(
+      `SELECT id, "paymentId", amount, "unconfirmedAmount" FROM payment_receipts
+          WHERE "transferFromPaymentId" = $1 AND status <> 'rejected'
+          ORDER BY id`,
+      [paymentId],
+    );
+    for (const t of outgoing) {
+      const next = this.round2(Math.min(Number(t.amount), Math.max(0, left)));
+      left = this.round2(left - next);
+      if (next === this.round2(Number(t.unconfirmedAmount))) continue;
+      await this.dataSource.query(
+        `UPDATE payment_receipts SET "unconfirmedAmount" = $2 WHERE id = $1`,
+        [t.id, next],
+      );
+      touched.add(Number(t.paymentId));
+      await this.syncUnconfirmed(Number(t.paymentId), touched, depth + 1);
+    }
   }
 
   /**
@@ -1203,22 +1265,20 @@ export class PaymentsService {
   }
 
   /**
-   * Sum of PENDING receipts grouped by paymentId for the given payment ids.
-   * Returns a Map<paymentId, pendingAmount>.
+   * Qatorlardagi tasdiqlanmagan pul (pending cheklar + boshqa qatordan kelgan
+   * tasdiqlanmagan pul − o'tkazilgani, `unconfirmedRawSql`). Faqat ko'rinish
+   * (`splitPaidForView`) uchun — qarzdan ayirilmaydi.
    */
   private async getPendingSumByPayment(
     paymentIds: number[],
   ): Promise<Map<number, number>> {
     if (paymentIds.length === 0) return new Map();
-    const rows = await this.receiptRepo
-      .createQueryBuilder('r')
-      .select('r.paymentId', 'paymentId')
-      .addSelect('COALESCE(SUM(r.amount), 0)', 'sum')
-      .where('r.paymentId IN (:...ids)', { ids: paymentIds })
-      .andWhere('r.status = :status', { status: PaymentReceiptStatus.PENDING })
-      .groupBy('r.paymentId')
-      .getRawMany<{ paymentId: number; sum: string }>();
-    return new Map(rows.map((r) => [Number(r.paymentId), Number(r.sum ?? 0)]));
+    const rows: { id: number; u: string }[] = await this.dataSource.query(
+      `SELECT p.id, GREATEST(0, ${unconfirmedRawSql('p')}) AS u
+         FROM payments p WHERE p.id = ANY($1::int[])`,
+      [paymentIds],
+    );
+    return new Map(rows.map((r) => [Number(r.id), Number(r.u ?? 0)]));
   }
 
   /**
@@ -3530,6 +3590,18 @@ export class PaymentsService {
     const balanceBefore = await this.getStudentTotalDebt(payment.studentId);
     const balanceAfter = this.round2(Math.max(0, balanceBefore - amount));
 
+    // Manbadagi hali tasdiqlanmagan pul birinchi bo'lib o'tadi: o'quvchi uchun
+    // to'langan, ustoz ustamasiga esa manba chek tasdiqlangandagina kiradi.
+    let unconfirmedAmount = 0;
+    if (args.fromPaymentId) {
+      const [src] = await this.dataSource.query(
+        `SELECT GREATEST(0, ${unconfirmedRawSql('p')}) AS u
+           FROM payments p WHERE p.id = $1`,
+        [args.fromPaymentId],
+      );
+      unconfirmedAmount = this.round2(Math.min(amount, Number(src?.u ?? 0)));
+    }
+
     return this.receiptRepo.save(
       this.receiptRepo.create({
         paymentId: payment.id,
@@ -3549,6 +3621,7 @@ export class PaymentsService {
         comment: args.comment,
         paymentMethod: null,
         transferFromPaymentId: args.fromPaymentId,
+        unconfirmedAmount: unconfirmedAmount as any,
         // Yangi pul tushmagani uchun qabul qiluvchi komissiyasi yo'q.
         receiverCommissionPercentSnapshot: 0 as any,
         receiverCommissionAmountSnapshot: 0 as any,
@@ -3628,35 +3701,35 @@ export class PaymentsService {
       return { releasedAmount: 0, carriedOverAmount: 0, refundedAmount: 0 };
     }
 
-    const { applied, leftover } = await this.applyTransferredMoneyToGroup({
-      studentId,
-      toGroupId,
-      amount: releasedAmount,
-      fromPaymentId: released[0]?.paymentId ?? null,
-      comment: args.comment ?? null,
-      performedById: args.performedById ?? null,
-    });
-
-    // Yangi guruhda yopadigan qarz qolmadi -> qolgan pul o'quvchining kredit
-    // balansi bo'ladi (avtomatik qaytarilmaydi): avval boshqa ochiq qarzlariga
-    // o'tadi, qolsa keyingi oylarni kutadi. Qaysi qatordan chiqqan bo'lsa
-    // o'shanga, oxirgisidan boshlab yozamiz.
-    let toCredit = leftover;
-    for (let i = released.length - 1; i >= 0 && toCredit > 0; i--) {
-      const { paymentId, amount } = released[i];
-      const part = Math.min(amount, toCredit);
+    // Har bir bo'shagan qator puli o'z manbasi bilan o'tadi (ko'chirish cheki
+    // qaysi qatordan kelganini va tasdiqlanmagan qismini bilishi uchun).
+    // Yangi guruhda joy qolmasa — qolgani o'sha manbaning kreditiga
+    // (avtomatik qaytarilmaydi): keyin boshqa ochiq qarzlarga o'tadi.
+    let applied = 0;
+    let leftover = 0;
+    for (const { paymentId, amount } of released) {
+      const res = await this.applyTransferredMoneyToGroup({
+        studentId,
+        toGroupId,
+        amount,
+        fromPaymentId: paymentId,
+        comment: args.comment ?? null,
+        performedById: args.performedById ?? null,
+      });
+      applied = this.round2(applied + res.applied);
+      if (res.leftover <= 0) continue;
+      leftover = this.round2(leftover + res.leftover);
       const source = await this.paymentRepo.findOne({
         where: { id: paymentId },
       });
       if (!source) continue;
       source.transferredOutAmount = this.round2(
-        Math.max(0, Number(source.transferredOutAmount ?? 0) - part),
+        Math.max(0, Number(source.transferredOutAmount ?? 0) - res.leftover),
       ) as any;
       source.creditAmount = this.round2(
-        Number(source.creditAmount ?? 0) + part,
+        Number(source.creditAmount ?? 0) + res.leftover,
       ) as any;
       await this.paymentRepo.save(source);
-      toCredit = this.round2(toCredit - part);
     }
     const creditApplied =
       leftover > 0
@@ -5330,6 +5403,7 @@ export class PaymentsService {
       }
     }
 
+    const unconfirmedMap = await this.getPendingSumByPayment(paymentIds);
     // enrich response with computed fields (overdue, remaining, discount breakdown)
     return Promise.all(
       data.map(async (p: any) => {
@@ -5348,7 +5422,10 @@ export class PaymentsService {
         const receivedAmount = this.round2(Number(p.amountPaid ?? 0));
         // Ko'rinish uchun: tasdiqlangan va hali tasdiq kutayotgan qism.
         const { confirmed: amountPaid, pending: pendingAmount } =
-          splitPaidForView(receivedAmount, pending.pendingAmount);
+          splitPaidForView(
+            receivedAmount,
+            unconfirmedMap.get(Number(p.id)) ?? 0,
+          );
         // Kassa qarzi (ko'rinish): tasdiqlanmagan pul ayirilmagan.
         const remainingAmount = this.round2(amountDue - amountPaid);
         // O'quvchidan hali olinishi kerak bo'lgan summa (qarz).
@@ -5748,24 +5825,14 @@ export class PaymentsService {
       throw new BadRequestException('Bu oy uchun darslar rejalashtirilmagan');
     }
 
-    // Get pending receipts amount
-    const pendingRaw = await this.receiptRepo
-      .createQueryBuilder('r')
-      .select([
-        'COALESCE(SUM(r.amount), 0) as "pendingAmount"',
-        'COUNT(r.id) as "pendingReceiptsCount"',
-      ])
-      .where('r.paymentId = :paymentId', { paymentId: id })
-      .andWhere('r.status = :status', {
-        status: PaymentReceiptStatus.PENDING,
-      })
-      .getRawOne<{ pendingAmount: string; pendingReceiptsCount: string }>();
-
     // To'langan pul (`paid-money.ts`) — tasdiq kutayotgani ham ichida;
     // ko'rinish uchun ikkiga ajratiladi.
     const totalPaid = this.round2(Number(payment.amountPaid ?? 0));
     const { confirmed: currentAmountPaid, pending: pendingAmount } =
-      splitPaidForView(totalPaid, Number(pendingRaw?.pendingAmount ?? 0));
+      splitPaidForView(
+        totalPaid,
+        (await this.getPendingSumByPayment([payment.id])).get(payment.id) ?? 0,
+      );
     const remainingAmount = this.round2(Math.max(0, amountDue - totalPaid));
 
     return {
@@ -5910,7 +5977,7 @@ export class PaymentsService {
     const receivedAmount = this.round2(Number(payment.amountPaid ?? 0));
     const { confirmed: amountPaid, pending: pendingAmount } = splitPaidForView(
       receivedAmount,
-      Number(pendingRaw?.pendingAmount ?? 0),
+      (await this.getPendingSumByPayment([payment.id])).get(payment.id) ?? 0,
     );
     const remainingAmount = this.round2(amountDue - amountPaid);
     const payableNow = this.round2(Math.max(0, amountDue - receivedAmount));

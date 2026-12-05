@@ -24,6 +24,7 @@ import { dayjs } from '@/shared/utils/dayjs';
 import { PaymentsService } from '@/modules/payments/payments.service';
 import { StudentsService } from '@/modules/students/students.service';
 import { UserRole } from '@/common/enums/user-role.enums';
+import { confirmedPaidSql } from '@/modules/payments/paid-money';
 
 const ORG = 4;
 const CENTER = 7;
@@ -140,6 +141,16 @@ async function main() {
       } as any,
       ADMIN,
     );
+  /** Ustoz ustamasi bazasi: qatordagi TASDIQLANGAN to'langan pul. */
+  const confirmedOf = async (paymentId: number) =>
+    Number(
+      (
+        await ds.query(
+          `SELECT ${confirmedPaidSql('p')} AS c FROM payments p WHERE p.id = $1`,
+          [paymentId],
+        )
+      )[0]?.c ?? 0,
+    );
   const receipts = async (sid: number) =>
     (await ds.query(
       `SELECT r.id, r."paymentId", r.amount, r.status, r."transferFromPaymentId"
@@ -211,6 +222,11 @@ async function main() {
       round2(a0.due - a2.due),
     );
 
+    check(
+      "ustama bazasi: tasdiqlanmagan pul A da ham, B ga o'tganida ham 0",
+      [await confirmedOf(a2.id), await confirmedOf(b2.id)],
+      [0, 0],
+    );
     const beforeConfirm = await rows(s1);
     await payments.confirmReceipt((sub as any).receipt.id, ADMIN);
     await settle();
@@ -226,6 +242,11 @@ async function main() {
       'tasdiqlashdan keyin ham refund 0',
       after.reduce((s, r) => s + r.refunded, 0),
       0,
+    );
+    check(
+      "tasdiqlangach ustama bazasi = to'langan (A va B)",
+      [await confirmedOf(a2.id), await confirmedOf(b2.id)],
+      [a2.paid, b2.paid],
     );
     check(
       "A va B PREV: refund yo'q, kredit yo'q",
