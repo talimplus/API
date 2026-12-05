@@ -192,7 +192,9 @@ export class RegistryService {
               s."centerId", p."groupId", g."name" AS "groupName",
               g."monthlyFee" AS "groupMonthlyFee",
               p."lessonsPlanned", p."lessonsBillable", p."registryAmount",
-              p."registryLessons", p."amountDue", p."amountPaid", p."refundedAmount"
+              p."registryLessons", p."amountDue", p."amountPaid",
+              -- ortiqcha pul: qo'lda qaytarilgan + kredit + boshqa qarzga o'tgan
+              (p."refundedAmount" + p."creditAmount" + p."transferredOutAmount") AS "refundedAmount"
          FROM "payments" p
          JOIN "students" s ON s."id" = p."studentId"
          JOIN "groups" g ON g."id" = p."groupId"
@@ -457,7 +459,8 @@ export class RegistryService {
         registryLessons: r.registryLessons,
         registryAmount: round2(r.registryAmount),
         // O'quvchining o'zi: oyning reestrdan tashqari qismi uchun qarz va
-        // to'lagani; reestr oyida to'langan pul — `refundedAmount` (ortiqcha).
+        // to'lagani; reestr oyida to'langan ortiqcha pul — `refundedAmount`
+        // (qaytarilgan + kredit + boshqa qarzlarga o'tgan).
         amountDue: round2(r.amountDue),
         amountPaid: round2(r.amountPaid),
         refundedAmount: round2(r.refundedAmount),

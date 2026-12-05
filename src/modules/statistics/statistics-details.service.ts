@@ -7,6 +7,7 @@ import {
   INCOME_DAY,
   RECEIPT_DAY,
   RECEIPT_OTHER_MONTH,
+  ROW_CONFIRMED,
   ROW_PENDING,
   digitsArg,
   num,
@@ -378,7 +379,7 @@ export class StatisticsDetailsService {
     const rows = await this.ds.query(
       `WITH x AS (
          SELECT p.id, p."studentId", p."groupId", p."forMonth", p."amountDue" AS due,
-                p."amountPaid" AS paid, ${ROW_PENDING} AS pending
+                ${ROW_CONFIRMED} AS paid, ${ROW_PENDING} AS pending
            FROM payments p
            JOIN students s ON s.id = p."studentId"
            JOIN centers c ON c.id = s."centerId"

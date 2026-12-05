@@ -45,14 +45,14 @@ export class TeacherEarningsService {
     private readonly deductionsService: StaffDeductionsService,
   ) {}
 
-  /** O'tkazma manbasi: to'lov qatori va uning oxirgi tasdiqlangan cheki. */
+  /** O'tkazma manbasi: to'lov qatori va uning oxirgi (rad etilmagan) cheki. */
   private async carrySource(m: EntityManager, paymentId?: number) {
     if (!paymentId) return {};
     const [row] = await m.query(
       `SELECT p."id" AS "paymentId", p."studentId", p."groupId",
               (SELECT r."id" FROM "payment_receipts" r
-                WHERE r."paymentId" = p."id" AND r."status" = 'confirmed'
-                ORDER BY r."confirmedAt" DESC NULLS LAST, r."id" DESC LIMIT 1
+                WHERE r."paymentId" = p."id" AND r."status" <> 'rejected'
+                ORDER BY r."createdAt" DESC, r."id" DESC LIMIT 1
               ) AS "receiptId"
          FROM "payments" p WHERE p."id" = $1`,
       [paymentId],

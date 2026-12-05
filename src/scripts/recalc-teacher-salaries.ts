@@ -92,10 +92,11 @@ async function loadSalaries(ds: DataSource): Promise<SalaryRow[]> {
             (SELECT COUNT(*) FROM "payment_receipts" r
                JOIN "payments" p ON p."id" = r."paymentId"
                JOIN "groups" g ON g."id" = p."groupId"
-              WHERE r."status" = 'confirmed'
+              -- pul chek yozilganda to'langan (payments/paid-money.ts)
+              WHERE r."status" <> 'rejected'
                 AND p."forMonth" = s."forMonth"
                 AND e."calculatedAt" IS NOT NULL
-                AND r."confirmedAt" > e."calculatedAt"
+                AND r."createdAt" > e."calculatedAt"
                 AND (g."teacherId" = s."userId" OR EXISTS (
                       SELECT 1 FROM "group_teacher_periods" tp
                        WHERE tp."groupId" = g."id" AND tp."teacherId" = s."userId"))

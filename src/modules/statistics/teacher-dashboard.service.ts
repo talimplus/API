@@ -1,3 +1,4 @@
+import { pendingPartSql } from '@/modules/payments/paid-money';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -11,11 +12,16 @@ import { salaryMoneyView } from '@/modules/staff-salaries/salary-math';
 const TREND_MONTHS = 6;
 const DEBTORS_LIMIT = 100;
 
-/** `amountDue - amountPaid`, manfiy emas. */
-const DEBT_SQL = `GREATEST(p."amountDue" - p."amountPaid", 0)`;
-/** Qatorning tasdiq kutayotgan cheklari (pul xodimda, hali kassada emas). */
-const PENDING_SQL = `(SELECT COALESCE(SUM(r.amount), 0) FROM payment_receipts r
-  WHERE r."paymentId" = p.id AND r.status = 'pending')`;
+/**
+ * Ko'rinish uchun tasdiq kutayotgan qism (pul xodimda, hali kassada emas).
+ * `amountPaid` uni o'z ichiga oladi (`payments/paid-money.ts`); dashboard esa
+ * "yig'ilgan (tasdiqlangan)" va "tasdiq kutilmoqda" ni alohida ko'rsatadi.
+ */
+const PENDING_SQL = pendingPartSql('p');
+/** Admin tasdiqlagan qism. */
+const CONFIRMED_SQL = `(p."amountPaid" - ${PENDING_SQL})`;
+/** Kassa qarzi (ko'rinish): `amountDue - tasdiqlangan`, manfiy emas. Haqiqiy qarz = shu − PENDING. */
+const DEBT_SQL = `GREATEST(p."amountDue" - ${CONFIRMED_SQL}, 0)`;
 
 interface AttendanceCounts {
   present: number;
@@ -243,7 +249,7 @@ export class TeacherDashboardService {
               COUNT(*) FILTER (WHERE p.status = 'partial')::int AS "partialCount",
               COUNT(*) FILTER (WHERE p.status = 'unpaid')::int AS "unpaidCount",
               COALESCE(SUM(p."amountDue"), 0) AS "amountDue",
-              COALESCE(SUM(p."amountPaid"), 0) AS "amountPaid",
+              COALESCE(SUM(${CONFIRMED_SQL}), 0) AS "amountPaid",
               COALESCE(SUM(${DEBT_SQL}), 0) AS "debt",
               COALESCE(SUM(${PENDING_SQL}), 0) AS "pendingAmount"
          FROM payments p
@@ -300,7 +306,7 @@ export class TeacherDashboardService {
     return this.q(
       `SELECT TO_CHAR(p."forMonth", 'YYYY-MM') AS month,
               COALESCE(SUM(p."amountDue"), 0) AS "amountDue",
-              COALESCE(SUM(p."amountPaid"), 0) AS "amountPaid"
+              COALESCE(SUM(${CONFIRMED_SQL}), 0) AS "amountPaid"
          FROM payments p
         WHERE p."groupId" = ANY($1) AND p."forMonth" BETWEEN $2::date AND $3::date
         GROUP BY 1`,
@@ -333,7 +339,7 @@ export class TeacherDashboardService {
               g.name AS "groupName",
               SUM(${DEBT_SQL}) AS "totalDebt",
               SUM(CASE WHEN p."forMonth" = $2::date THEN ${DEBT_SQL} ELSE 0 END) AS "monthDebt",
-              COUNT(*) FILTER (WHERE p."amountDue" > p."amountPaid")::int AS "debtMonths",
+              COUNT(*) FILTER (WHERE p."amountDue" > ${CONFIRMED_SQL})::int AS "debtMonths",
               MAX(CASE WHEN p."forMonth" = $2::date THEN p.status::text END) AS "monthStatus",
               SUM(${PENDING_SQL}) AS "pendingAmount"
          FROM payments p
@@ -390,11 +396,11 @@ export class TeacherDashboardService {
                 BOOL_OR(p."forMonth" = $2::date) AS "hasRow",
                 MAX(CASE WHEN p."forMonth" = $2::date THEN p.status::text END) AS "monthStatus",
                 SUM(CASE WHEN p."forMonth" = $2::date THEN p."amountDue" ELSE 0 END) AS "amountDue",
-                SUM(CASE WHEN p."forMonth" = $2::date THEN p."amountPaid" ELSE 0 END) AS "amountPaid",
+                SUM(CASE WHEN p."forMonth" = $2::date THEN ${CONFIRMED_SQL} ELSE 0 END) AS "amountPaid",
                 SUM(CASE WHEN p."forMonth" = $2::date THEN ${PENDING_SQL} ELSE 0 END) AS "pendingAmount",
                 SUM(CASE WHEN p."forMonth" = $2::date THEN ${DEBT_SQL} ELSE 0 END) AS "monthDebt",
                 SUM(${DEBT_SQL}) AS "totalDebt",
-                COUNT(*) FILTER (WHERE p."amountDue" > p."amountPaid")::int AS "debtMonths"
+                COUNT(*) FILTER (WHERE p."amountDue" > ${CONFIRMED_SQL})::int AS "debtMonths"
            FROM payments p
           WHERE p."groupId" = ANY($1) AND p."forMonth" <= $2::date
           GROUP BY p."studentId", p."groupId"

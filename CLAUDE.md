@@ -135,7 +135,7 @@ Yangi servis metodi yozayotganda `organizationId` parametri **majburiy**.
   (`syncStudentStatusesForGroups`: hamma guruhi tugagan o'quvchi → `finished`).
 - Sana/jadval o'zgarsa → shu guruhning **ochiq** to'lovlari qayta hisoblanadi.
   Tugash sanasi **oldinga tortilsa** (yoki `finished` qilinsa) to'liq to'langan
-  oylar ham qayta hisoblanadi — o'tmagan darslar puli `refundedAmount` ga.
+  oylar ham qayta hisoblanadi — o'tmagan darslar puli `creditAmount` ga (boshqa qarzlarga o'tadi).
 - `lessonDurationMinutes` (default 90) — bitta darsning uzunligi. Guruhning
   barcha darslari bir xil uzunlikda deb hisoblanadi.
 - **O'chirish:** faqat o'z tashkiloti/filiali ichida; to'lov yoki davomat tarixi
@@ -169,7 +169,7 @@ i ham suriladi.
 - Qo'llash: yetishmagan oylar `ensurePaymentsForStudent({ groupIds })` bilan
   (boshqa guruhlarga tegmaydi), keyin `[eng erta oy .. ta'sirlangan oxirgi oy]`
   qatorlari **force** bilan qayta hisoblanadi (PAID ham: dars kamaysa —
-  `refundedAmount`, ko'paysa — qarz). Oyligi berilgan oy muzlagan qoladi.
+  `creditAmount`, ko'paysa — qarz). Oyligi berilgan oy muzlagan qoladi.
 - Cheklar: sana bugundan keyin emas, 24 oydan uzoq emas, `endDate` dan keyin emas;
   yangi sanadan oldingi kunlarga davomat bo'lsa — 422 `startDate`.
 - **Tashkilot ochilgan kundan oldin bo'lolmaydi** (`organizations.createdAt`,
@@ -343,17 +343,31 @@ amountDue = max(0, baseMonthlyFee * (1 - discountPercent / 100) - discountAmount
   `UsersService.findOne/update` bo'sh id da 404 beradi: TypeORM `where: { id: undefined }`
   shartsiz bo'lib, birinchi foydalanuvchini qaytaradi.
 - Muddatlar: `dueDate` = oyning 10-sanasi, `hardDueDate` = 15-sanasi (guruh timezone'ida).
-- **Tasdiqlash kutilmoqda** (2026-10-30): oy pulini to'liq topshirgan
-  (`amountPaid + pending >= amountDue`) qator — reception javobgarligida:
-  `isOverdue = false`, `status=unpaid|partial` va `overdueOnly` filtrlarida
-  chiqmaydi; `GET /payments?pendingOnly=true` — faqat `pending` cheki borlar.
-  Dashboard `payments.pendingAmount/pendingCount/collectableAmount`
-  (`collectable = Σ max(0, due − paid − pending)`).
+- **TO'LANGAN PUL — YAGONA QOIDA (2026-12-05, markaz egasi; `payments/paid-money.ts`)**:
+  kassir chek yozgan zahoti pul TO'LANGAN. `amountPaid` = rad etilmagan
+  (`pending` + `confirmed`) cheklar puli; chek yaratilganda darhol oshadi, status
+  yangilanadi. Tasdiqlash (`pending → confirmed`) — faqat ichki nazorat ("rahbar
+  kassadagi pulni oldi"): qarz, status, ko'chirish, ustama, ortiqcha pulga
+  TEGMAYDI. Rad etish pulni qaytarib oladi (`removeReceivedMoneyInTx`: kredit →
+  `amountPaid` → shu qatordan o'tkazilgan cheklar rad etilib, o'sha qatordan ham →
+  `refundedAmount`), ustama qayta hisoblanadi. Kutilayotgan chekni qarzdan
+  ALOHIDA AYIRISH TAQIQLANADI (ikki marta ayiriladi). Ko'rinish o'zgarmagan:
+  API javoblarida `amountPaid` = tasdiqlangan qism, `pendingAmount` = kutilayotgan
+  qism (`splitPaidForView`, SQL `pendingPartSql`), `receivedAmount` = hisobdagi
+  to'langan, `payableNow` = qarz; statistika/dashboard ham shu bo'linishda
+  (`ROW_CONFIRMED` + `ROW_PENDING`). Status `paid` bo'ladi, front yonida
+  "tasdiq kutilmoqda" belgisi. Prod hodisasi: student 657/597 (pending pul
+  ko'chirishda 0 deb ko'rilib, tasdiqda avtomatik refund yozilgan).
+  Ssenariy: `dist/src/scripts/pending-money.scenario.js` (nusxa bazada, 26 tekshiruv).
+  Eski ma'lumot: `node dist/src/scripts/pending-money-backfill.js [--org=ID] [--apply]`
+  (default DRY-RUN, idempotent).
+- **Kim qo'lida qancha** — `GET /payments/pending-receipts/by-staff` (`receipts.view`):
+  tasdiqlanmagan pul `receivedById` bo'yicha (summa, soni, eng eskisi, cheklar) —
+  kamomad nazorati; xodim sahifasidagi `unsettled*` ham shu cheklar.
 - **Cheklar va parallellik:** `submitReceipt` to'lov qatorini `FOR UPDATE` qulflab
   qoldiqni qayta tekshiradi (ikki xodim bir vaqtda ortiqcha qabul qila olmaydi;
-  `available < 0` bo'lsa ham rad etiladi). `confirmReceipt` chekni qulflab holatini
-  qayta tekshiradi, chek holati va pul **bitta tranzaksiyada** — ikki marta
-  tasdiqlab bo'lmaydi. Tasdiqlashda qarzdan ortiq pul `refundedAmount` ga.
+  `available < 0` bo'lsa ham rad etiladi). `confirmReceipt`/`rejectReceipt` chekni
+  qulflab holatini qayta tekshiradi — ikki marta tasdiqlab/rad etib bo'lmaydi.
 - Status: `UNPAID` / `PARTIAL` / `PAID` — `amountPaid` va `amountDue` nisbatidan chiqadi.
 
 **Yaratish va qayta hisoblash:**
@@ -368,8 +382,9 @@ amountDue = max(0, baseMonthlyFee * (1 - discountPercent / 100) - discountAmount
   qayta hisoblanadi (guruh erta yopildi, pauza); `force` (ko'chirishda maqsad guruh,
   pauza o'chirilganda) — shartsiz.
   - Dars qolmagan oy: pul ham, rad etilmagan **chek** ham bo'lmasa — **o'chiriladi**;
-    aks holda qarz 0, to'langan pul `refundedAmount` ga.
-  - Yangi qarz to'langandan kam bo'lsa farq **`refundedAmount` ga** (jimgina kesilmaydi).
+    aks holda qarz 0, to'langan pul `creditAmount` ga.
+  - Yangi qarz to'langandan kam bo'lsa farq **`creditAmount` ga** (jimgina kesilmaydi)
+    va oxirida `applyStudentCredit` bilan boshqa qarzlarga o'tadi.
 - **Qator manbasi — a'zolik oynalari, junction emas** (2026-11-30, prod student 666:
   oktyabrda L-2→L-5→L-3 ko'chirilgan, `freeMonths` oshirilib-qaytarilgach L-2/L-5 oktyabr
   qatorlari yo'qoldi). `ensurePaymentsForStudents` guruhlarni junction ∪ oynaga tegadigan
@@ -393,8 +408,11 @@ amountDue = max(0, baseMonthlyFee * (1 - discountPercent / 100) - discountAmount
   davomati bor dars yangi jadvalda yo'qolsa — 422.
 - O'quvchi shu oyning o'zida qaytsa joriy oy (PAID ham) majburan qayta hisoblanadi.
 - **Pul hech qachon izsiz yo'qolmaydi** (2026-09-27): qarzdan ortiq pul har doim
-  `refundedAmount` (kassadan chiqadi/qaytariladi) yoki `transferredOutAmount`
-  (boshqa guruhga o'tdi) ga yoziladi. Cheki bor qator o'chirilmaydi
+  `creditAmount` (o'quvchining kredit balansi), `transferredOutAmount` (boshqa
+  qarzga/guruhga o'tdi) yoki `refundedAmount` (FAQAT kassir "pulni qaytardim"
+  degan — `PUT /payments/refund-credit/student/:id`) ga yoziladi. Tizim hech qachon
+  o'zi `refundedAmount` yozmaydi (2026-12-05). Hisob: Σ rad etilmagan cheklar =
+  `amountPaid + refundedAmount + transferredOutAmount + creditAmount`. Cheki bor qator o'chirilmaydi
   (`payment_receipts` FK `ON DELETE CASCADE` — chek ham o'chib ketardi).
 - **Davomat to'lovni o'zgartirmaydi**: `recalcPaymentForAttendanceChange` faqat
   `lessonsExcused` (ma'lumot) ni yangilaydi. Ilgari u PAID qatorni ham bugungi
@@ -412,12 +430,14 @@ amountDue = max(0, baseMonthlyFee * (1 - discountPercent / 100) - discountAmount
   narxi `transfer-to-student` da tanlangan guruhlarga. `student_base_discounts.monthlyFee`
   endi yozilmaydi (faqat tarix). Backfill eski hisobni o'zgartirmaydi: tarix har bir
   guruhga nusxalangan (prod: 2063 qatorda 0 farq).
-- **`payments.creditAmount` — keyingi oylarga o'tadigan ortiqcha pul** (`…075`): admin
-  "qaytarish" o'rniga "keyingi oyga" ni tanlasa `refundedAmount` dan shu yerga o'tadi
-  (`carryRefundsForward`); `applyStudentCredit` o'quvchining keyingi ochiq oylariga
-  (avval o'sha guruh, eski oydan) ko'chirish cheki (`transferFromPaymentId`) bilan yozadi,
-  manbada `transferredOutAmount` ga o'tadi. Kelajak oy qatori yo'q bo'lsa kutadi — kunlik
-  cron (00:10) `applyAllStudentCredits`. Kassadan chiqmagan — statistikada refund emas.
+- **`payments.creditAmount` — o'quvchining kredit balansi** (`…075`, 2026-12-05 dan
+  ortiqcha pulning YAGONA joyi): chek, ko'chirish, chiqarish, to'xtatish, qayta hisob,
+  chegirma — qarzdan ortgan pul shu yerga. `applyStudentCredit` uni o'quvchining BOSHQA
+  ochiq qarzlariga eskidan yangiga (oy teng bo'lsa avval o'sha guruh) ko'chirish cheki
+  (`transferFromPaymentId`) bilan yozadi, manbada `transferredOutAmount` ga o'tadi. Qarz
+  qolmasa kutadi — kunlik cron (00:10) `applyAllStudentCredits`. Shaxsiy narx olib
+  tashlanganda `overpayment=carry` (default) / `refund` — qarzlardan qolgan qism
+  qaytarilgan deb belgilanadi.
 - **Summadagi chegirma fanga bog'lanmagan bo'lsa** (doimiy `discountAmount` yoki
   `groupId` siz davr) — o'quvchining umumiy to'lovidan **bir marta**: shu oydagi
   "asosiy" guruh (a'zolik oynasi eng erta boshlangani, teng bo'lsa kichik id)
@@ -425,8 +445,8 @@ amountDue = max(0, baseMonthlyFee * (1 - discountPercent / 100) - discountAmount
   `discountAmountApplied` / summary `discountAmount` shuni ko'rsatadi. Foizli
   chegirma har guruhda qoladi.
 - **Qarz qayta oshsa** (pauza bekor qilindi, sana uzaytirildi) shu qatordagi
-  `refundedAmount` avval qarzni yopishga qaytadi (to'lov tizimi pulni
-  qaytarganini kuzatmaydi — `refundedAmount` "o'quvchining haqi").
+  `creditAmount` avval qarzni yopishga qaytadi. `refundedAmount` (qo'lda qaytarilgan,
+  kassadan chiqqan) tegilmaydi.
 - Chegirma yig'indisi 100% dan oshsa xato **tashlanmaydi** — 100% qo'llanib log
   yoziladi (aks holda bitta o'quvchi oylik cron'ni to'xtatardi). Chegirma davri
   qo'shilganda/o'zgarganda/o'chirilganda o'quvchining ochiq to'lovlari darhol
@@ -454,14 +474,15 @@ amountDue = max(0, baseMonthlyFee * (1 - discountPercent / 100) - discountAmount
   va kerak bo'lsa refund yozadi), `PUT /payments/calculate/:id`.
 
 **Chek/receipt oqimi (`payment_receipts`):**
-`pay-partial` / `mark-as-paid` → `PENDING` receipt → `receipts.confirm` bilan tasdiqlanadi
-(`CONFIRMED`) yoki rad etiladi. Tasdiqlangandan keyingina `payment.amountPaid` oshadi.
+`pay-partial` / `mark-as-paid` → `PENDING` receipt (admin olsa darhol `CONFIRMED`) —
+`payment.amountPaid` SHU ZAHOTI oshadi. `receipts.confirm` faqat holatni o'zgartiradi;
+rad etilsa pul qaytarib olinadi (yuqoridagi "yagona qoida").
 - `invoiceNo` — markaz ichida ketma-ket, oyning birinchi chekida biriktiriladi;
   keyingi qisman to'lovlar `1 → 1-A → 1-A-B` ko'rinishida davom etadi.
 - `transactionNo`, `balanceBefore/After`, `paymentMethod` (`CASH/CARD/BANK_TRANSFER/ONLINE`).
 - Qabul qilgan xodim komissiyasi (`receiverCommission*Snapshot`) — manager/reception uchun,
   qabul paytida snapshot olinadi.
-- Ortiqcha pul: `amountDue` pasaysa `amountPaid` kesiladi va farq `refundedAmount` ga yoziladi.
+- Ortiqcha pul: `amountDue` pasaysa `amountPaid` kesiladi va farq `creditAmount` ga yoziladi.
 
 **Eksport:** `GET /payments/export` — ExcelJS, `Content-Disposition` orqali fayl nomi.
 
@@ -475,6 +496,11 @@ iyun oyligi iyunda turadi, pul iyulda berilsa ham. Ilgari bu to'lov oyi edi (iyu
 - `teacher_monthly_earnings` (unique: teacher+forMonth):
   `totalEarning = baseSalarySnapshot + commissionAmount + carryOverCommission`.
   Komissiya — shu oy uchun o'quvchilardan **tushgan pul** (PAID + PARTIAL `amountPaid`) × foiz.
+  `amountPaid` tasdiq kutayotgan chekni ham o'z ichiga oladi (2026-12-05) — ustama chek
+  yozilganda oshadi, rad etilsa qayta hisoblanadi. Prognozda `estimate = calculated +
+  to'lanmagan ulushi` (kutilayotgani `calculated` ichida); "tasdiqlash kutilmoqda /
+  hali to'lanmagan" ajratmasi ko'rinish uchun qoladi. Menejer/qabulxonaning o'z
+  komissiyasi esa TASDIQLANGAN cheklardan (topshirmagan pulga ulush yo'q).
 - **Har to'lovda qayta hisoblanadi** (`triggerTeacherEarningsRecalcForPayment`, fire-and-forget).
   Joriy oy o'quvchilar to'lagan sari o'sib boradi; kelajak oyga oldindan to'lov o'sha oy
   ochilganda hisoblanadi.
@@ -569,7 +595,7 @@ finished→ active
 - **Tahrirda guruh faqat qo'shiladi** (2026-10-26, `assertNoOngoingGroupRemoved`):
   `PUT /students/:id` dagi `groupIds` tugamagan joriy guruhni tushirib qoldirsa
   — 422 `groupIds`. Guruh almashtirish faqat `POST /students/transfer` orqali
-  (aks holda pul `refundedAmount` ga tushib, yangi guruhda to'liq qarz
+  (aks holda pul kreditga tushib, yangi guruhda to'liq qarz
   yozilardi). Tugagan guruhni ro'yxatdan olib tashlash mumkin. Shunchaki chiqish —
   pastdagi `leave-group`.
 - **Bitta guruhdan chiqish** (2026-11-05): `POST /students/:id/leave-group`
@@ -578,7 +604,8 @@ finished→ active
   `stopDate` exclusive, default bugun, kelajak bo'lolmaydi; shu kundan boshlab SHU
   guruhda `present/late/excused` bo'lsa — 422 (bugun uchun ham: bugun kelgan bo'lsa ertaga
   chiqariladi). A'zolik yopiladi, junction'dan o'chadi, shu guruh to'lovlari sanagacha
-  qayta hisoblanadi (ortiqcha pul `refundedAmount` ga, qarz shu guruhda qoladi),
+  qayta hisoblanadi (ortiqcha pul `creditAmount` ga → boshqa qarzlariga; javobda
+  `creditAmount`; qarz shu guruhda qoladi),
   boshqa guruhlar tegilmaydi (faqat summadagi chegirma to'liq oyli guruhga o'tishi
   mumkin). Oxirgi tugamagan guruhi bo'lsa `returnLikelihood` majburiy va o'quvchi
   `stopped` bo'ladi; junction'dan o'chgani uchun qaytganda bu guruh qayta ochilmaydi.
@@ -608,8 +635,8 @@ finished→ active
   o'rtasi ham: har dars o'z sanasidagi narxda — `resolveBaseFeeForLessons`). `StudentGroupFeeService.clearFrom`:
   shu guruhda shu sanadan narx 0 (oldingi darslar eski narxda — kerak bo'lsa baseline qatori),
   keyin `rebillAfterBackdating` faqat shu guruh (PAID ham). Guruh narxi qimmat — farq
-  qarz; arzon — ortiqcha pul `refund` da `refundedAmount`, `carry` da `creditAmount` →
-  keyingi oylar. Preview: `computeMonthBilling({ personalFeeClearedFrom })`.
+  qarz; arzon — ortiqcha pul avval boshqa qarzlarga, qolgani `carry` (default) da
+  `creditAmount` → keyingi oylar, `refund` da `refundedAmount`. Preview: `computeMonthBilling({ personalFeeClearedFrom })`.
 - **Tizim rolini reset** — `POST /roles/:id/reset` (`RolesService.reset`): nomi va
   ruxsatlari `role.presets.ts` ga; `GET /roles` da `canReset` / `isDefault`.
 - **Birinchi N oy tekin** (`students.freeMonths`, migratsiya `…069`, 0 — yo'q):
@@ -676,8 +703,9 @@ Pul qismi — `PaymentsService.settlePaymentsForTransfer`:
    yoziladi va yangi guruh to'loviga **tasdiqlangan chek** bilan o'tkaziladi
    (`payment_receipts.transferFromPaymentId`, `paymentMethod` bo'sh, qabul
    qiluvchi komissiyasi yo'q — kassaga yangi pul tushmagan);
-4. yangi guruhda yopadigan qarz qolmasa — qoldiq `refundedAmount` ga o'tadi
-   (naqd qaytariladi). `refundedAmount` = pul kassadan chiqdi,
+4. yangi guruhda yopadigan qarz qolmasa — qoldiq `creditAmount` ga o'tadi va
+   o'quvchining boshqa qarzlariga yoziladi (2026-12-05: avtomatik qaytarish yo'q;
+   pending chek ham to'langan — student 657). `refundedAmount` = pul kassadan chiqdi,
    `transferredOutAmount` = pul markazda qoldi; ikkalasi aralashtirilmaydi;
 5. **eski guruhdagi qarz o'sha guruhda qoladi** — ko'chirish bloklanmaydi.
 6. **davomat bitta guruhda bo'ladi** (2026-10-13): ko'chirish sanasidan
@@ -1050,7 +1078,7 @@ Migratsiyalar `…079`, `…080` (belgi kun aniqligida, `payments.registryLesson
   filial o'chiq — 422) — tanlangan **kundan** (berilmasa shu oyning 1-kunidan), o'tgan kun ham.
   Sana o'zi o'zgarsa ham yuboriladi. O'sha oydan beri pul to'langan oylar bo'lsa
   (`GET /students/:id/registry-check`, front so'raydi): `registryIncludePaid = true` — ular ham
-  reestrga, to'langan pul `refundedAmount` (ortiqcha: qaytarish yoki o'tkazish); aks holda reestr
+  reestrga, to'langan pul ortiqcha bo'ladi (`creditAmount` → boshqa qarzlar / keyingi oylar); aks holda reestr
   oxirgi to'langan oydan **keyingi oydan** (`registry.deferred = true`). Olib tashlash — tanlangan
   kundan. Tanlangan kundan keyingi tarix bekor bo'ladi. O'sha oydan joriy oygacha qatorlar (PAID
   ham) force qayta hisoblanadi (`recalculateForRegistry`) — o'qituvchi ulushi **o'sha oy**

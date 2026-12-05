@@ -69,7 +69,8 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
  * - belgi tanlangan KUNDAN qo'yiladi (o'tgan sana ham bo'lishi mumkin);
  * - o'sha oy(lar) uchun o'quvchi pul to'lagan bo'lsa — admin so'raladi:
  *   "ha" → shu oy ham reestrda, to'langan pul ortiqcha bo'lib qoladi
- *   (`refundedAmount`: qaytariladi yoki keyingi oyga o'tkaziladi);
+ *   (`creditAmount` → o'quvchining boshqa qarzlariga / keyingi oylarga;
+ *   avtomatik qaytarilmaydi, `payments/paid-money.ts`);
  *   "yo'q" → pul to'langan oylar oddiy holicha, reestr keyingi oydan;
  * - belgi olib tashlansa — tanlangan kundan;
  * - o'qituvchi ulushi o'sha oy oyligiga qo'shiladi;
@@ -195,17 +196,17 @@ export class RegistryPeriodsService {
   ): Promise<RegistryPaidMonth[]> {
     const rows: { forMonth: string; amount: string }[] = await this.ds.query(
       `SELECT TO_CHAR(p."forMonth", 'YYYY-MM-01') AS "forMonth",
-              SUM(p."amountPaid" + COALESCE(p."refundedAmount", 0)
-                  + COALESCE((SELECT SUM(r."amount") FROM "payment_receipts" r
-                               WHERE r."paymentId" = p."id" AND r."status" = 'pending'), 0)
-              ) AS "amount"
+              -- amountPaid tasdiq kutayotgan cheklarni ham o'z ichiga oladi
+              -- (payments/paid-money.ts); ortiqcha pul — kredit / boshqa
+              -- qarzga o'tgani / qo'lda qaytarilgani.
+              SUM(p."amountPaid" + p."refundedAmount" + p."creditAmount"
+                  + p."transferredOutAmount") AS "amount"
          FROM "payments" p
         WHERE p."studentId" = $1 AND p."forMonth" >= $2::date
           AND ($3::date IS NULL OR p."forMonth" <= $3::date)
         GROUP BY p."forMonth"
-       HAVING SUM(p."amountPaid") > 0 OR BOOL_OR(EXISTS (
-                SELECT 1 FROM "payment_receipts" r
-                 WHERE r."paymentId" = p."id" AND r."status" = 'pending'))
+       HAVING SUM(p."amountPaid" + p."refundedAmount" + p."creditAmount"
+                  + p."transferredOutAmount") > 0
         ORDER BY p."forMonth"`,
       [studentId, fromMonth, toMonth ?? null],
     );

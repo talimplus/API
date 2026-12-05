@@ -386,14 +386,26 @@ export class PaymentsController {
   }
 
   @Put('confirm-receipt/:id')
-  @ApiOperation({ summary: 'Confirm a payment receipt (admin approval)' })
+  @ApiOperation({
+    summary: 'Confirm a payment receipt (admin approval)',
+    description:
+      'Faqat ichki nazorat: rahbar kassadagi pulni qabul qilib oldi. Pul chek ' +
+      "yozilganda to'langan bo'lgan — tasdiqlash qarz, status, ustoz ustamasi " +
+      "va ortiqcha pulni o'zgartirmaydi.",
+  })
   @RequirePermissions('receipts.confirm')
   async confirmReceipt(@Req() req: any, @Param('id', ParseIntPipe) id: number) {
     return this.paymentsService.confirmReceipt(id, req.user);
   }
 
   @Put('reject-receipt/:id')
-  @ApiOperation({ summary: 'Reject a payment receipt (admin rejection)' })
+  @ApiOperation({
+    summary: 'Reject a payment receipt (admin rejection)',
+    description:
+      "Faqat tasdiq kutayotgan chek. Chek puli to'lovdan ayiriladi (qarz qaytadan " +
+      "paydo bo'ladi); u ko'chirish/kredit bilan boshqa oyga o'tgan bo'lsa, o'sha " +
+      "o'tkazma ham bekor qilinadi. Ustoz ustamasi qayta hisoblanadi.",
+  })
   @RequirePermissions('receipts.reject')
   async rejectReceipt(
     @Req() req: any,
@@ -461,6 +473,43 @@ export class PaymentsController {
       dateTo,
       search,
     });
+  }
+
+  @Get('pending-receipts/by-staff')
+  @ApiOperation({
+    summary: "Kim qo'lida qancha tasdiqlanmagan pul (kamomad nazorati)",
+    description:
+      "Pul chek yozilgan zahoti to'langan hisoblanadi; admin tasdiqlamaguncha u " +
+      "pulni qabul qilgan xodimning javobgarligida. Har bir xodim bo'yicha: " +
+      '`{ userId, firstName, lastName, isActive, count, amount, oldestAt, receipts[] }` ' +
+      "(chek: id, amount, checkNo, receivedAt, student, group, forMonth), summa bo'yicha " +
+      'kamayish tartibida. Filterlar `pending-receipts` bilan bir xil. Javob: ' +
+      '`{ staff, totalAmount, totalCount }`.',
+  })
+  @ApiQuery({ name: 'centerId', required: false, type: Number })
+  @ApiQuery({ name: 'dateFrom', required: false, example: '2026-09-01' })
+  @ApiQuery({ name: 'dateTo', required: false, example: '2026-09-30' })
+  @ApiQuery({ name: 'search', required: false })
+  @RequirePermissions('receipts.view')
+  async pendingReceiptsByStaff(
+    @Req() req: any,
+    @Query('centerId') centerId?: number,
+    @Query('dateFrom') dateFrom?: string,
+    @Query('dateTo') dateTo?: string,
+    @Query('search') search?: string,
+  ) {
+    const isAdmin =
+      req.user.role === UserRole.ADMIN ||
+      req.user.role === UserRole.SUPER_ADMIN;
+    const effectiveCenterId = isAdmin
+      ? centerId
+        ? +centerId
+        : undefined
+      : req.user.centerId;
+    return this.paymentsService.pendingReceiptsByStaff(
+      req.user.organizationId,
+      { centerId: effectiveCenterId, dateFrom, dateTo, search },
+    );
   }
 
   @Get('receipts-stats')
@@ -689,8 +738,9 @@ export class PaymentsController {
       "boshlab taqsimlaydi. `amount` berilmasa — jami qarz to'liq to'lanadi. " +
       "Misol: 400000/oy dan 2 oy (800000) qarzi bo'lgan o'quvchi 600000 to'lasa, " +
       "1-oy to'liq yopiladi va 2-oyga 200000 tushib, 200000 qarz qoladi. " +
-      'Admin/super_admin uchun avtomatik tasdiqlanadi; reception/manager uchun ' +
-      'PENDING receipt yaratiladi (admin keyin tasdiqlaydi).',
+      "Pul chek yozilgan zahoti to'langan hisoblanadi (qarz kamayadi, status " +
+      'yangilanadi). Admin/super_admin cheki darhol tasdiqlangan; reception/manager ' +
+      'cheki PENDING — admin tasdiqlashi faqat ichki nazorat.',
   })
   @ApiBody({ type: PayStudentDebtDto })
   @ApiResponse({
@@ -738,6 +788,34 @@ export class PaymentsController {
       dto.paymentMethod,
       dto.paidAt,
       dto.groupId,
+    );
+  }
+
+  @Put('refund-credit/student/:studentId')
+  @ApiOperation({
+    summary: "Ortiqcha pulni qaytardim (o'quvchining kredit balansidan)",
+    description:
+      "Ortiqcha pul hech qachon avtomatik qaytarilmaydi: u o'quvchining boshqa " +
+      "ochiq qarzlariga o'tadi, qarz qolmasa kredit balansi (`creditAmount`) " +
+      "bo'lib turadi. Kassir pulni naqd qaytarganda shu endpoint bilan " +
+      'belgilaydi: kreditdan `amount` (berilmasa — hammasi) `refundedAmount` ' +
+      "ga o'tadi. Avval qarzlarga o'tadigani o'tkaziladi. Javob: " +
+      '`{ refunded, creditLeft }`.',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      properties: { amount: { type: 'number', example: 123077 } },
+    },
+  })
+  @RequirePermissions('payments.create')
+  async refundStudentCredit(
+    @Param('studentId', ParseIntPipe) studentId: number,
+    @Body('amount') amount?: number,
+  ) {
+    return this.paymentsService.refundStudentCredit(
+      studentId,
+      amount != null ? Number(amount) : undefined,
     );
   }
 

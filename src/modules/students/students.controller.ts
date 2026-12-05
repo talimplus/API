@@ -331,9 +331,10 @@ export class StudentsController {
     description:
       'Faqat `groupId` guruhida: `student_group_fees` da `fromDate` dan narx 0, shu ' +
       "oydan joriy oygacha shu guruh to'lovlari majburan qayta hisoblanadi (PAID ham). " +
-      "Guruh narxi qimmat bo'lsa farq qarz bo'ladi; arzon bo'lsa ortiqcha pul " +
-      "`overpayment` bo'yicha: `refund` — `refundedAmount`, `carry` — keyingi oylarga " +
-      "(`creditAmount` → ko'chirish cheki). Javob: `{ studentId, groupId, fromMonth, " +
+      "Guruh narxi qimmat bo'lsa farq qarz bo'ladi; arzon bo'lsa ortiqcha pul avval " +
+      "o'quvchining boshqa ochiq qarzlariga o'tadi, qolgani `overpayment` bo'yicha: " +
+      '`refund` — kassir qaytardi (`refundedAmount`), `carry` (default) — kredit ' +
+      '(`creditAmount`, keyingi oylarga). Javob: `{ studentId, groupId, fromMonth, ' +
       'overpayment, overpaidAmount, refundedAmount, carriedAmount, appliedAmount, waitingAmount }`.',
   })
   @ApiBody({ type: ClearPersonalFeeDto })
@@ -347,7 +348,7 @@ export class StudentsController {
       id,
       dto.groupId,
       dto.fromDate,
-      dto.overpayment ?? OverpaymentMode.REFUND,
+      dto.overpayment ?? OverpaymentMode.CARRY,
       req.user?.userId ?? null,
     );
   }
@@ -358,10 +359,11 @@ export class StudentsController {
     summary: "O'quvchi bitta guruhda o'qishni to'xtatadi",
     description:
       "A'zolik shu sanada yopiladi, guruh to'lovlari shu sanagacha qayta " +
-      'hisoblanadi (ortiqcha pul `refundedAmount` ga, qarz shu guruhda qoladi), ' +
+      "hisoblanadi (ortiqcha pul o'quvchining kreditiga — boshqa qarzlariga o'tadi, " +
+      'avtomatik qaytarilmaydi; qarz shu guruhda qoladi), ' +
       "boshqa guruhlariga tegilmaydi. Oxirgi tugamagan guruhi bo'lsa o'quvchi " +
       "`stopped` bo'ladi (`returnLikelihood` majburiy). Javob: " +
-      '`{ studentId, groupId, stopDate, studentStopped, refundedAmount, remainingDebt }`.',
+      '`{ studentId, groupId, stopDate, studentStopped, creditAmount, remainingDebt }`.',
   })
   @ApiBody({ type: LeaveGroupDto })
   leaveGroup(

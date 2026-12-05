@@ -108,7 +108,7 @@ export class TelegramNotifierService {
         return;
       }
 
-      const remaining = await this.computeMonthRemaining(payment);
+      const remaining = this.computeMonthRemaining(payment);
       await this.sendToStudent(organizationId, student.id, (lang) =>
         paymentMessage(
           lang,
@@ -228,18 +228,16 @@ export class TelegramNotifierService {
              c."name"  AS "centerName",
              g."name"  AS "groupName",
              TO_CHAR(p."forMonth", 'YYYY-MM-DD') AS "forMonth",
-             -- Money already handed to reception (pending receipt) is not
-             -- debt for the parent — same rule as the payments list.
-             (p."amountDue" - p."amountPaid" - (SELECT COALESCE(SUM(r."amount"), 0) FROM "payment_receipts" r
-                WHERE r."paymentId" = p."id" AND r."status" = 'pending')) AS "debt"
+             -- "amountPaid" already includes money handed to reception
+             -- (pending receipts) — payments/paid-money.ts.
+             (p."amountDue" - p."amountPaid") AS "debt"
       FROM "payments" p
       JOIN "students" s ON s."id" = p."studentId"
       JOIN "centers"  c ON c."id" = s."centerId"
       LEFT JOIN "groups" g ON g."id" = p."groupId"
       WHERE c."organizationId" = $1
         AND p."status" <> 'paid'
-        AND (p."amountDue" - p."amountPaid" - (SELECT COALESCE(SUM(r."amount"), 0) FROM "payment_receipts" r
-                WHERE r."paymentId" = p."id" AND r."status" = 'pending')) > 0
+        AND (p."amountDue" - p."amountPaid") > 0
         AND p."forMonth" <= DATE_TRUNC('month', CURRENT_DATE)
         AND EXISTS (
           SELECT 1 FROM "telegram_parent_links" l
@@ -316,21 +314,12 @@ export class TelegramNotifierService {
   }
 
   /**
-   * Shu oy uchun qolgan qarz: tasdiqlangan pul + tasdiq kutayotgan cheklar
-   * `amountDue` dan ayriladi (pending pul allaqachon ota-onadan olingan).
+   * Shu oy uchun qolgan qarz. `amountPaid` tasdiq kutayotgan cheklarni ham
+   * o'z ichiga oladi (`payments/paid-money.ts`) — alohida ayirilmaydi.
    */
-  private async computeMonthRemaining(payment: Payment): Promise<number> {
-    const pending = await this.receiptRepo
-      .createQueryBuilder('r')
-      .select('COALESCE(SUM(r.amount), 0)', 'sum')
-      .where('r.paymentId = :paymentId', { paymentId: payment.id })
-      .andWhere('r.status = :status', { status: PaymentReceiptStatus.PENDING })
-      .getRawOne<{ sum: string }>();
-
+  private computeMonthRemaining(payment: Payment): number {
     const remaining =
-      Number(payment.amountDue ?? 0) -
-      Number(payment.amountPaid ?? 0) -
-      Number(pending?.sum ?? 0);
+      Number(payment.amountDue ?? 0) - Number(payment.amountPaid ?? 0);
     return Math.max(0, Math.round(remaining * 100) / 100);
   }
 }

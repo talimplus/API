@@ -28,8 +28,9 @@ const MAX_MONTHS_BACK = 23;
  * guruhda guruh narxi ishlatiladi va to'lovlar (to'langan oylar ham) qayta
  * hisoblanadi:
  * - yangi narx qimmat — farq qarz bo'lib qoladi;
- * - arzon — ortiqcha pul admin tanlovi bilan qaytariladi (`refund`) yoki
- *   keyingi oylarga o'tkaziladi (`carry`).
+ * - arzon — ortiqcha pul avval o'quvchining boshqa ochiq qarzlariga o'tadi;
+ *   qolgani admin tanlovi bilan qaytarilgan deb belgilanadi (`refund`) yoki
+ *   kredit bo'lib keyingi oylarni kutadi (`carry`).
  * Tanlangan sanadan oldingi darslar (shu oyda ham) eski narxda qoladi; boshqa guruhlar tegilmaydi.
  */
 @Injectable()
@@ -93,11 +94,7 @@ export class StudentPersonalFeeService {
     const date = this.normalizeDate(fromDate);
     await this.assertHasPersonalFee(student, group, date);
 
-    const refundsBefore = await this.refundsByPayment(
-      student.id,
-      group.id,
-      date,
-    );
+    const before = await this.releasedByPayment(student.id, group.id, date);
 
     await this.groupFees.clearFrom(student.id, group.id, date);
     await this.studentRepo.update(student.id, {
@@ -106,42 +103,48 @@ export class StudentPersonalFeeService {
         (student.groups ?? []).map((g) => g.id),
       ),
     });
+    // Ortiqcha pul qayta hisobning o'zida kredit bo'ladi va o'quvchining
+    // boshqa ochiq qarzlariga o'tadi (`paid-money.ts`).
     await this.paymentsService.rebillAfterBackdating({
       studentIds: [student.id],
       groupIds: [group.id],
       fromDate: date,
     });
+    // Qolgan kredit bo'lsa — shu amal muallifi nomidan qarzlarga.
+    await this.paymentsService.applyStudentCredit(student.id, performedById);
 
-    // Qayta hisoblashda paydo bo'lgan ortiqcha pul (faqat shu amal sabab).
-    const refundsAfter = await this.refundsByPayment(
-      student.id,
-      group.id,
-      date,
-    );
-    const excess = [...refundsAfter]
-      .map(([paymentId, after]) => ({
-        paymentId,
-        amount:
-          Math.round((after - (refundsBefore.get(paymentId) ?? 0)) * 100) / 100,
-      }))
-      .filter((x) => x.amount > 0);
-    const overpaid = excess.reduce((s, x) => s + x.amount, 0);
+    // Qayta hisoblashda bo'shagan ortiqcha pul (faqat shu amal sabab).
+    const after = await this.releasedByPayment(student.id, group.id, date);
+    const delta = (k: 'credit' | 'moved') =>
+      Math.round((after[k] - before[k]) * 100) / 100;
+    const overpaid = Math.max(0, delta('credit') + delta('moved'));
 
-    let carry = { carried: 0, applied: 0, waiting: 0 };
-    if (overpayment === OverpaymentMode.CARRY && excess.length) {
-      carry = await this.paymentsService.carryRefundsForward(
+    // "Qaytarish" tanlansa — qarzlarga o'tmay qolgan qism qaytarilgan deb
+    // belgilanadi (qarzi bor o'quvchiga pul qaytmaydi).
+    let refunded = 0;
+    if (overpayment === OverpaymentMode.REFUND && overpaid > 0) {
+      const waiting = await this.paymentsService.studentCreditBalance(
         student.id,
-        excess,
-        performedById,
       );
+      const amount = Math.min(overpaid, waiting);
+      if (amount > 0) {
+        refunded = (
+          await this.paymentsService.refundStudentCredit(student.id, amount)
+        ).refunded;
+      }
     }
+    const carry = {
+      carried: Math.round((overpaid - refunded) * 100) / 100,
+      applied: Math.max(0, delta('moved')),
+      waiting: await this.paymentsService.studentCreditBalance(student.id),
+    };
     return {
       studentId: student.id,
       groupId: group.id,
       fromDate: date,
       overpayment,
       overpaidAmount: Math.round(overpaid * 100) / 100,
-      refundedAmount: Math.round((overpaid - carry.carried) * 100) / 100,
+      refundedAmount: refunded,
       carriedAmount: carry.carried,
       appliedAmount: carry.applied,
       waitingAmount: carry.waiting,
@@ -235,19 +238,20 @@ export class StudentPersonalFeeService {
     }
   }
 
-  private async refundsByPayment(
+  /** Shu guruh qatorlaridan bo'shagan pul: kredit va boshqa qarzga o'tgani. */
+  private async releasedByPayment(
     studentId: number,
     groupId: number,
     date: string,
-  ): Promise<Map<number, number>> {
-    const rows: { id: number; refundedAmount: string }[] =
-      await this.studentRepo.query(
-        `SELECT "id", "refundedAmount" FROM "payments"
-          WHERE "studentId" = $1 AND "groupId" = $2 AND "forMonth" >= DATE_TRUNC('month', $3::date)`,
-        [studentId, groupId, date],
-      );
-    return new Map(
-      rows.map((r) => [Number(r.id), Number(r.refundedAmount ?? 0)]),
+  ): Promise<{ credit: number; moved: number }> {
+    const [row] = await this.studentRepo.query(
+      `SELECT COALESCE(SUM("creditAmount"), 0) AS "credit",
+              COALESCE(SUM("transferredOutAmount"), 0) AS "moved"
+         FROM "payments"
+        WHERE "studentId" = $1 AND "groupId" = $2
+          AND "forMonth" >= DATE_TRUNC('month', $3::date)`,
+      [studentId, groupId, date],
     );
+    return { credit: Number(row?.credit ?? 0), moved: Number(row?.moved ?? 0) };
   }
 }

@@ -1,7 +1,10 @@
-/** Qayta hisoblashda ortiqcha to'langan pul bilan nima qilinadi. */
+/**
+ * Qayta hisoblashda ortiqcha to'langan pulning boshqa qarzlarga o'tmay qolgan
+ * qismi bilan nima qilinadi (avval doim qarzlarga o'tadi).
+ */
 export enum OverpaymentMode {
-  /** O'quvchiga qaytariladi (`refundedAmount`, kassadan chiqadi). */
+  /** Kassir pulni qaytardi (`refundedAmount`, kassadan chiqadi). */
   REFUND = 'refund',
-  /** Keyingi oylarga o'tadi (`creditAmount` → ko'chirish cheki). */
+  /** Kredit bo'lib qoladi (`creditAmount` → keyingi oylar, ko'chirish cheki). */
   CARRY = 'carry',
 }

@@ -22,11 +22,11 @@ export class ClearPersonalFeeDto {
   @ApiProperty({
     enum: OverpaymentMode,
     required: false,
-    default: OverpaymentMode.REFUND,
+    default: OverpaymentMode.CARRY,
     description:
-      "Guruh narxi arzon bo'lib to'langan oylarda ortiqcha pul chiqsa: `refund` — " +
-      "o'quvchiga qaytariladi (`refundedAmount`), `carry` — keyingi oylarga o'tadi " +
-      "(keyingi oy qatori hali yo'q bo'lsa `creditAmount` da kutadi, oy ochilganda o'tadi).",
+      "Guruh narxi arzon bo'lib to'langan oylarda ortiqcha pul chiqsa, u avval o'quvchining " +
+      "boshqa ochiq qarzlariga o'tadi. Qolgani: `refund` — kassir pulni qaytardi " +
+      "(`refundedAmount`), `carry` — kredit bo'lib keyingi oylarni kutadi (`creditAmount`).",
   })
   @IsOptional()
   @IsEnum(OverpaymentMode)

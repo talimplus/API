@@ -9,6 +9,7 @@ import {
   PaymentStatus,
 } from '@/modules/payments/entities/payment.entity';
 import { InjectRepository } from '@nestjs/typeorm';
+import { splitPaidForView } from '@/modules/payments/paid-money';
 import {
   Brackets,
   DataSource,
@@ -233,13 +234,13 @@ export class PaymentsService {
     return { percent, amount: commissionAmount };
   }
   /**
-   * Tasdiqlangan pulni to'lov qatoriga qo'shadi (chaqiruvchining
-   * tranzaksiyasi ichida, qator qulflangan holda).
+   * Olingan pulni (chek yozilgan zahoti — tasdiq kutilmaydi, `paid-money.ts`)
+   * to'lov qatoriga qo'shadi (chaqiruvchining tranzaksiyasi ichida, qator
+   * qulflangan holda).
    *
-   * Qarzdan ortiq pul YO'QOLMAYDI: chek o'zgarmaydi (kassaga shuncha pul
-   * tushgan), ortiqchasi `refundedAmount` ga — o'quvchiga qaytariladigan pul
-   * bo'lib yoziladi. Bu holat chek qabul qilingandan keyin qarz kamayganda
-   * (chegirma, ko'chirish, guruh erta yopilishi) yuz beradi.
+   * Qarzdan ortiq pul YO'QOLMAYDI va AVTOMATIK QAYTARILMAYDI: ortiqchasi
+   * `creditAmount` ga (o'quvchining kredit balansi) yoziladi, keyin
+   * `applyStudentCredit` uni boshqa ochiq qarzlarga o'tkazadi.
    */
   private async addConfirmedMoneyInTx(
     manager: EntityManager,
@@ -262,7 +263,7 @@ export class PaymentsService {
     const nextPaid = Math.min(nextPaidRaw, amountDue);
     const excess = this.round2(nextPaidRaw - nextPaid);
     if (excess > 0) {
-      this.releaseMoneyFromPayment(lockedPayment, excess, 'refund');
+      this.releaseMoneyFromPayment(lockedPayment, excess, 'credit');
     }
 
     lockedPayment.amountPaid = nextPaid as any;
@@ -279,7 +280,10 @@ export class PaymentsService {
     return PaymentStatus.UNPAID;
   }
 
-  /** Pul qo'shilgandan keyingi fon ishlari (referral, o'qituvchi daromadi). */
+  /**
+   * Pul qo'shilgandan / ayirilgandan keyingi fon ishlari: referral, o'qituvchi
+   * daromadi va ortiqcha pul (kredit) o'quvchining boshqa qarzlariga.
+   */
   private afterConfirmedMoney(saved: { result: Payment; prevPaid: number }) {
     if (saved.prevPaid === 0 && Number(saved.result.amountPaid ?? 0) > 0) {
       void this.applyReferralDiscountOnFirstPayment(
@@ -300,6 +304,15 @@ export class PaymentsService {
         );
       },
     );
+
+    // Qarzdan ortgan pul — o'quvchining boshqa ochiq qarzlariga.
+    if (Number(saved.result.creditAmount ?? 0) > 0) {
+      void this.applyStudentCredit(saved.result.studentId).catch((e) =>
+        this.logger.warn(
+          `Credit apply failed student=${saved.result.studentId}: ${(e as any)?.message ?? e}`,
+        ),
+      );
+    }
   }
 
   private async applyConfirmedMoneyToPayment(args: {
@@ -334,21 +347,9 @@ export class PaymentsService {
 
     const amountDue = Number(payment.amountDue ?? 0);
     const amountPaid = Number(payment.amountPaid ?? 0);
-    const remaining = this.round2(amountDue - amountPaid);
-
-    // Sum pending receipts to prevent over-collection
-    const pendingSum = await this.receiptRepo
-      .createQueryBuilder('r')
-      .select('COALESCE(SUM(r.amount), 0)', 'sum')
-      .where('r.paymentId = :paymentId', { paymentId })
-      .andWhere('r.status = :status', { status: PaymentReceiptStatus.PENDING })
-      .getRawOne<{ sum: string }>();
-    const pendingTotal = Number(pendingSum?.sum ?? 0);
-
-    const availableToCollect = Math.max(
-      0,
-      this.round2(remaining - pendingTotal),
-    );
+    // `amountPaid` tasdiq kutayotgan cheklarni ham o'z ichiga oladi
+    // (`paid-money.ts`) — qoldiq shundan.
+    const availableToCollect = Math.max(0, this.round2(amountDue - amountPaid));
     if (amt > availableToCollect) {
       throw new BadRequestException(
         `Maksimal qabul qilish mumkin bo'lgan summa: ${availableToCollect}`,
@@ -374,7 +375,7 @@ export class PaymentsService {
     // Bir martalik to'liq to'lovmi? (birinchi va butun qoldiqni yopadi)
     const singleFull =
       installmentIndex === 1 &&
-      this.round2(amountPaid + pendingTotal + amt) >= this.round2(amountDue);
+      this.round2(amountPaid + amt) >= this.round2(amountDue);
     const checkNo = this.buildCheckNo(invoiceNo, installmentIndex, singleFull);
 
     // Global yagona tranzaktsiya raqami (har to'lov uchun alohida).
@@ -384,7 +385,8 @@ export class PaymentsService {
     const balanceBefore = await this.getStudentTotalDebt(payment.studentId);
     const balanceAfter = this.round2(Math.max(0, balanceBefore - amt));
 
-    // If admin/super_admin submits, auto-confirm (boss took money)
+    // Admin o'zi olgan pul — darhol tasdiqlangan (ko'rinish uchun). Pul esa
+    // har qanday holatda chek yozilgan zahoti to'langan hisoblanadi.
     const isAdmin =
       currentUser.role === UserRole.ADMIN ||
       currentUser.role === UserRole.SUPER_ADMIN;
@@ -422,8 +424,7 @@ export class PaymentsService {
 
     // Ikki xodim bir vaqtda bitta oyga pul qabul qilsa ikkalasi ham yuqoridagi
     // tekshiruvdan o'tib ketmasligi uchun: qatorni qulflab, qoldiqni qayta
-    // tekshirib, chekni shu tranzaksiyada yozamiz (admin bo'lsa pul ham shu
-    // yerda qo'shiladi).
+    // tekshirib, chek va pulni shu tranzaksiyada yozamiz.
     const txResult = await this.dataSource.transaction(async (manager) => {
       const locked = await manager
         .getRepository(Payment)
@@ -433,21 +434,10 @@ export class PaymentsService {
         .getOne();
       if (!locked) throw new NotFoundException(`To'lov topilmadi`);
 
-      const lockedPending = await manager
-        .getRepository(PaymentReceipt)
-        .createQueryBuilder('r')
-        .select('COALESCE(SUM(r.amount), 0)', 'sum')
-        .where('r.paymentId = :paymentId', { paymentId })
-        .andWhere('r.status = :status', {
-          status: PaymentReceiptStatus.PENDING,
-        })
-        .getRawOne<{ sum: string }>();
       const lockedAvailable = Math.max(
         0,
         this.round2(
-          Number(locked.amountDue ?? 0) -
-            Number(locked.amountPaid ?? 0) -
-            Number(lockedPending?.sum ?? 0),
+          Number(locked.amountDue ?? 0) - Number(locked.amountPaid ?? 0),
         ),
       );
       if (amt > lockedAvailable) {
@@ -457,29 +447,22 @@ export class PaymentsService {
       }
 
       const savedReceipt = await manager.save(receipt);
-      const money = isAdmin
-        ? await this.addConfirmedMoneyInTx(manager, payment.id, amt)
-        : null;
+      // Tasdiq kutilmaydi: pul shu zahoti to'langan (`paid-money.ts`).
+      const money = await this.addConfirmedMoneyInTx(manager, payment.id, amt);
       return { savedReceipt, money };
     });
 
     const savedReceipt = txResult.savedReceipt;
     const check = await this.buildCheckFromReceipt(savedReceipt.id);
 
-    if (txResult.money) {
-      this.afterConfirmedMoney(txResult.money);
-      // Pul qabul qilindi (admin bo'lgani uchun darhol tasdiqlangan ham).
-      this.notifyParents(savedReceipt.id, 'received');
-      return {
-        receipt: savedReceipt,
-        payment: txResult.money.result,
-        pending: false,
-        check,
-      };
-    }
-
+    this.afterConfirmedMoney(txResult.money);
     this.notifyParents(savedReceipt.id, 'received');
-    return { receipt: savedReceipt, pending: true, check };
+    return {
+      receipt: savedReceipt,
+      payment: txResult.money.result,
+      pending: !isAdmin,
+      check,
+    };
   }
 
   async submitFullReceipt(
@@ -500,25 +483,11 @@ export class PaymentsService {
       throw new BadRequestException('Payment is already fully paid');
     }
 
-    // Tasdiq kutayotgan pul allaqachon o'quvchidan olingan — uni qayta olmaymiz.
-    // Aks holda submitReceipt "Maksimal qabul qilish mumkin bo'lgan summa" xatosini
-    // qaytaradi va pending receipt bor oyni umuman to'liq to'lab bo'lmaydi.
-    const pendingSum = await this.receiptRepo
-      .createQueryBuilder('r')
-      .select('COALESCE(SUM(r.amount), 0)', 'sum')
-      .where('r.paymentId = :paymentId', { paymentId })
-      .andWhere('r.status = :status', { status: PaymentReceiptStatus.PENDING })
-      .getRawOne<{ sum: string }>();
-    const payableNow = this.round2(remaining - Number(pendingSum?.sum ?? 0));
-    if (payableNow <= 0) {
-      throw new BadRequestException(
-        "Qolgan summa allaqachon qabul qilingan va admin tasdig'ini kutmoqda",
-      );
-    }
-
+    // `amountPaid` tasdiq kutayotgan pulni ham o'z ichiga oladi — qoldiq
+    // o'quvchidan olinadigan summaning o'zi.
     return this.submitReceipt(
       paymentId,
-      payableNow,
+      remaining,
       currentUser,
       comment,
       paymentMethod,
@@ -566,19 +535,19 @@ export class PaymentsService {
         throw new BadRequestException('Receipt is rejected');
       }
 
+      // Tasdiqlash — faqat ichki nazorat ("rahbar kassadagi pulni oldi").
+      // Pul chek yozilganda qo'shilgan; bu yerda qarz, status, ustama,
+      // ortiqcha pul — hech narsa o'zgarmaydi (`paid-money.ts`).
       receipt.status = PaymentReceiptStatus.CONFIRMED;
       receipt.confirmedById = currentUser.userId;
       receipt.confirmedAt = new Date();
       receipt.receiverCommissionPercentSnapshot = snap.percent as any;
       receipt.receiverCommissionAmountSnapshot = snap.amount as any;
       const savedReceipt = await manager.save(receipt);
-
-      const money = await this.addConfirmedMoneyInTx(
-        manager,
-        receipt.paymentId,
-        Number(receipt.amount ?? 0),
-      );
-      return { receipt: savedReceipt, payment: money.result, money };
+      const payment = await manager
+        .getRepository(Payment)
+        .findOne({ where: { id: receipt.paymentId } });
+      return { receipt: savedReceipt, payment, money: true };
     });
 
     if (!tx.money) {
@@ -589,7 +558,6 @@ export class PaymentsService {
       };
     }
 
-    this.afterConfirmedMoney(tx.money);
     const check = await this.buildCheckFromReceipt(tx.receipt.id);
     this.notifyParents(tx.receipt.id, 'confirmed');
 
@@ -621,15 +589,165 @@ export class PaymentsService {
       return { receipt, alreadyRejected: true };
     }
 
-    receipt.status = PaymentReceiptStatus.REJECTED;
-    (receipt as any).rejectedReason = reason ?? null;
-    const savedReceipt = await this.receiptRepo.save(receipt);
+    // Chek qulflanadi, holat qayta tekshiriladi; chek holati va pulni ayirish
+    // bitta tranzaksiyada (ikki marta ayirilmaydi).
+    const affected = new Set<number>();
+    const savedReceipt = await this.dataSource.transaction(async (manager) => {
+      const locked = await manager
+        .getRepository(PaymentReceipt)
+        .createQueryBuilder('r')
+        .setLock('pessimistic_write')
+        .where('r.id = :id', { id: receiptId })
+        .getOne();
+      if (!locked) throw new NotFoundException('Receipt not found');
+      if (locked.status !== PaymentReceiptStatus.PENDING) {
+        throw new BadRequestException(
+          'Faqat tasdiq kutayotgan chekni rad etish mumkin',
+        );
+      }
+      locked.status = PaymentReceiptStatus.REJECTED;
+      (locked as any).rejectedReason = reason ?? null;
+      const saved = await manager.save(locked);
+      // Chek yozilganda qo'shilgan pul endi yo'q — qarz qaytadan paydo bo'ladi.
+      await this.removeReceivedMoneyInTx(
+        manager,
+        locked.paymentId,
+        Number(locked.amount ?? 0),
+        affected,
+      );
+      return saved;
+    });
+
+    await this.afterMoneyRemoved(affected);
 
     // Ota-onaga "pul qabul qilindi" xabari ketgan bo'lishi mumkin — tuzatib
     // qo'yamiz, aks holda u to'lovni amalga oshgan deb biladi.
     this.notifyParents(savedReceipt.id, 'rejected');
 
     return { receipt: savedReceipt };
+  }
+
+  /**
+   * Rad etilgan chek pulini qatordan olib tashlaydi (`paid-money.ts`).
+   * Pul qayerda turgan bo'lsa o'sha yerdan, shu tartibda:
+   *  1) `creditAmount` (hali hech qayerga o'tmagan ortiqcha pul);
+   *  2) `amountPaid` — shu oy qarzi qaytadan paydo bo'ladi;
+   *  3) shu qatordan boshqa qatorlarga o'tkazilgan pul (ko'chirish / kredit
+   *     cheklari, eng yangisidan) — o'sha chek rad etiladi va pul o'sha
+   *     qatordan ham xuddi shunday olinadi; chekning ortgan qismi shu
+   *     qatorga kredit bo'lib qaytadi (keyin yana qarzlarga o'tadi);
+   *  4) `refundedAmount` (qo'lda qaytarilgan deb belgilangan pul).
+   */
+  private async removeReceivedMoneyInTx(
+    manager: EntityManager,
+    paymentId: number,
+    amount: number,
+    affected: Set<number>,
+  ): Promise<void> {
+    const p = await manager
+      .getRepository(Payment)
+      .createQueryBuilder('p')
+      .setLock('pessimistic_write')
+      .where('p.id = :id', { id: paymentId })
+      .getOne();
+    if (!p) return;
+    let need = this.round2(Math.max(0, amount));
+    const take = (have: unknown) => {
+      const t = this.round2(Math.min(Number(have ?? 0), need));
+      need = this.round2(need - t);
+      return t;
+    };
+    p.creditAmount = this.round2(
+      Number(p.creditAmount ?? 0) - take(p.creditAmount),
+    ) as any;
+    p.amountPaid = this.round2(
+      Number(p.amountPaid ?? 0) - take(p.amountPaid),
+    ) as any;
+
+    if (need > 0) {
+      const children = await manager
+        .getRepository(PaymentReceipt)
+        .createQueryBuilder('r')
+        .setLock('pessimistic_write')
+        .where('r.transferFromPaymentId = :id', { id: paymentId })
+        .andWhere('r.status != :rejected', {
+          rejected: PaymentReceiptStatus.REJECTED,
+        })
+        .orderBy('r.id', 'DESC')
+        .getMany();
+      for (const child of children) {
+        if (need <= 0) break;
+        const childAmount = Number(child.amount ?? 0);
+        child.status = PaymentReceiptStatus.REJECTED;
+        child.comment = [
+          child.comment,
+          "Manba chek rad etildi — o'tkazilgan pul bekor qilindi",
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        await manager.save(child);
+        await this.removeReceivedMoneyInTx(
+          manager,
+          child.paymentId,
+          childAmount,
+          affected,
+        );
+        p.transferredOutAmount = this.round2(
+          Math.max(0, Number(p.transferredOutAmount ?? 0) - childAmount),
+        ) as any;
+        const used = Math.min(childAmount, need);
+        need = this.round2(need - used);
+        // Chekning rad etilgan pulga tegishli bo'lmagan qismi shu qatorda
+        // qoladi va yana boshqa qarzlarga o'tadi.
+        const back = this.round2(childAmount - used);
+        if (back > 0) {
+          p.creditAmount = this.round2(
+            Number(p.creditAmount ?? 0) + back,
+          ) as any;
+        }
+      }
+    }
+    if (need > 0) {
+      p.refundedAmount = this.round2(
+        Number(p.refundedAmount ?? 0) - take(p.refundedAmount),
+      ) as any;
+      if (Number(p.refundedAmount) <= 0) p.refundedAt = null;
+    }
+    if (need > 0) {
+      this.logger.warn(
+        `removeReceivedMoney: payment=${paymentId} da ${need} so'm topilmadi`,
+      );
+    }
+    p.status = this.statusFor(
+      Number(p.amountPaid ?? 0),
+      Number(p.amountDue ?? 0),
+    );
+    await manager.save(p);
+    affected.add(p.id);
+  }
+
+  /** Pul ayirilgan qatorlar: ustoz ustamasi va qaytgan kredit. */
+  private async afterMoneyRemoved(paymentIds: Set<number>) {
+    if (!paymentIds.size) return;
+    const rows = await this.paymentRepo.find({
+      where: { id: In([...paymentIds]) },
+    });
+    for (const r of rows) {
+      void this.triggerTeacherEarningsRecalcForPayment(r.id).catch(
+        () => undefined,
+      );
+    }
+    for (const studentId of new Set(
+      rows
+        .filter((r) => Number(r.creditAmount ?? 0) > 0)
+        .map((r) => r.studentId),
+    )) {
+      await this.applyStudentCredit(studentId).catch((e) =>
+        this.logger.warn(
+          `Credit apply failed student=${studentId}: ${(e as any)?.message ?? e}`,
+        ),
+      );
+    }
   }
 
   /**
@@ -841,6 +959,98 @@ export class PaymentsService {
     };
   }
 
+  /**
+   * 🧾 Kim qo'lida qancha tasdiqlanmagan pul (kamomad nazorati).
+   *
+   * Pul chek yozilgan zahoti to'langan (`paid-money.ts`), lekin admin uni
+   * kassaga qabul qilib olmaguncha (`pending`) pul qabul qilgan xodimning
+   * (`receivedById`) javobgarligida. Har bir xodim bo'yicha: jami summa, cheklar
+   * soni, eng eski chek sanasi va cheklar ro'yxati (o'quvchi, guruh, oy).
+   * Filterlar `pending-receipts` bilan bir xil.
+   */
+  async pendingReceiptsByStaff(
+    organizationId: number,
+    args: {
+      centerId?: number;
+      dateFrom?: string;
+      dateTo?: string;
+      search?: string;
+    },
+  ) {
+    const receipts = await this.buildPendingReceiptsQuery(organizationId, args)
+      .leftJoinAndSelect('r.receivedBy', 'receiver')
+      .orderBy('COALESCE(r.receivedAt, r.createdAt)', 'ASC')
+      .addOrderBy('r.id', 'ASC')
+      .getMany();
+
+    const byStaff = new Map<
+      number,
+      {
+        userId: number | null;
+        firstName: string | null;
+        lastName: string | null;
+        isActive: boolean;
+        count: number;
+        amount: number;
+        oldestAt: Date | null;
+        receipts: Array<{
+          id: number;
+          amount: number;
+          checkNo: string | null;
+          receivedAt: Date;
+          student: { id: number; firstName: string; lastName: string } | null;
+          group: { id: number; name: string } | null;
+          forMonth: string | null;
+        }>;
+      }
+    >();
+    for (const r of receipts as any[]) {
+      const key = Number(r.receivedById ?? 0);
+      const receiver = r.receivedBy ?? null;
+      const entry = byStaff.get(key) ?? {
+        userId: r.receivedById ?? null,
+        firstName: receiver?.firstName ?? null,
+        lastName: receiver?.lastName ?? null,
+        isActive: receiver?.isActive ?? true,
+        count: 0,
+        amount: 0,
+        oldestAt: null,
+        receipts: [],
+      };
+      const at: Date = r.receivedAt ?? r.createdAt;
+      entry.count += 1;
+      entry.amount = this.round2(entry.amount + Number(r.amount ?? 0));
+      if (!entry.oldestAt || at < entry.oldestAt) entry.oldestAt = at;
+      entry.receipts.push({
+        id: r.id,
+        amount: Number(r.amount ?? 0),
+        checkNo: r.checkNo ?? null,
+        receivedAt: at,
+        student: r.payment?.student
+          ? {
+              id: r.payment.student.id,
+              firstName: r.payment.student.firstName,
+              lastName: r.payment.student.lastName,
+            }
+          : null,
+        group: r.payment?.group
+          ? { id: r.payment.group.id, name: r.payment.group.name }
+          : null,
+        forMonth: r.payment?.forMonth
+          ? dayjs(r.payment.forMonth).format('YYYY-MM')
+          : null,
+      });
+      byStaff.set(key, entry);
+    }
+
+    const staff = [...byStaff.values()].sort((a, b) => b.amount - a.amount);
+    return {
+      staff,
+      totalAmount: this.round2(staff.reduce((sum, x) => sum + x.amount, 0)),
+      totalCount: staff.reduce((sum, x) => sum + x.count, 0),
+    };
+  }
+
   async listPendingReceipts(
     organizationId: number,
     args: {
@@ -1045,12 +1255,14 @@ export class PaymentsService {
     const months = await Promise.all(
       payments.map(async (p) => {
         const amountDue = Number(p.amountDue ?? 0);
-        const amountPaid = Number(p.amountPaid ?? 0);
-        const pendingAmount = this.round2(pendingMap.get(p.id) ?? 0);
+        // To'langan pul (`paid-money.ts`) — tasdiq kutayotgani ham ichida.
+        const receivedAmount = this.round2(Number(p.amountPaid ?? 0));
+        // Ko'rinish uchun: tasdiqlangan va hali tasdiq kutayotgan qism.
+        const { confirmed: amountPaid, pending: pendingAmount } =
+          splitPaidForView(receivedAmount, pendingMap.get(p.id) ?? 0);
+        // Kassa qarzi (ko'rinish): admin tasdiqlamagan pul ham ayirilmagan.
         const remaining = this.round2(Math.max(0, amountDue - amountPaid));
-        // O'quvchi topshirgan pul (tasdiqlangan + tasdiq kutayotgan).
-        const receivedAmount = this.round2(amountPaid + pendingAmount);
-        // Shu oy uchun o'quvchidan hali olinishi kerak bo'lgan summa.
+        // Shu oy uchun o'quvchidan hali olinishi kerak bo'lgan summa (qarz).
         const payableNow = this.round2(Math.max(0, amountDue - receivedAmount));
 
         // Proratsiyani tushuntirish uchun dars sanoqlari (Payment'da saqlangan).
@@ -1370,18 +1582,13 @@ export class PaymentsService {
       throw new BadRequestException(`O'quvchida qarzdorlik yo'q`);
     }
 
-    const pendingMap = await this.getPendingSumByPayment(
-      openPayments.map((p) => p.id),
-    );
-
-    // Har oy uchun hozir yig'ish mumkin bo'lgan summa = qoldiq - pending.
+    // Har oy uchun hozir yig'ish mumkin bo'lgan summa = qarz (`amountPaid`
+    // tasdiq kutayotgan pulni ham o'z ichiga oladi).
     const perMonth = openPayments
       .map((p) => {
-        const remaining = this.round2(
-          Number(p.amountDue ?? 0) - Number(p.amountPaid ?? 0),
+        const available = this.round2(
+          Math.max(0, Number(p.amountDue ?? 0) - Number(p.amountPaid ?? 0)),
         );
-        const pending = pendingMap.get(p.id) ?? 0;
-        const available = this.round2(Math.max(0, remaining - pending));
         return { payment: p, available };
       })
       .filter((x) => x.available > 0);
@@ -1390,9 +1597,7 @@ export class PaymentsService {
       perMonth.reduce((s, x) => s + x.available, 0),
     );
     if (totalAvailable <= 0) {
-      throw new BadRequestException(
-        `Yig'ish mumkin bo'lgan qarz yo'q (barcha summalar tasdiqlash kutmoqda)`,
-      );
+      throw new BadRequestException(`O'quvchida qarzdorlik yo'q`);
     }
 
     const amount =
@@ -1503,7 +1708,13 @@ export class PaymentsService {
       manualExcludedAmount: 0,
     });
 
-    const amountPaid = Number(payment.amountPaid ?? 0);
+    // Ko'rinish (ro'yxat bilan bir xil): `amountPaid` — tasdiqlangan qism,
+    // `newRemaining` — kassa qarzi (front undan tasdiq kutayotganini ayiradi).
+    // Hisobdagi to'langan pul tasdiq kutayotganini ham o'z ichiga oladi.
+    const { confirmed: amountPaid } = splitPaidForView(
+      Number(payment.amountPaid ?? 0),
+      (await this.getPendingSumByPayment([payment.id])).get(payment.id) ?? 0,
+    );
     // Bitta billable dars narxi.
     const perLessonAmount =
       base.lessonsBillable > 0
@@ -1580,15 +1791,16 @@ export class PaymentsService {
     payment.manualExcludedReason = String(args.comment).trim();
     payment.amountDue = preview.newAmountDue as any;
 
-    // Agar allaqachon yangi summadan ko'p to'langan bo'lsa — farqni qaytaramiz.
+    // Allaqachon yangi summadan ko'p to'langan bo'lsa — farq o'quvchining
+    // kredit balansiga (keyin boshqa qarzlariga o'tadi; avtomatik qaytarilmaydi).
     const amountDue = preview.newAmountDue;
     let amountPaid = Number(payment.amountPaid ?? 0);
     if (amountPaid > amountDue) {
-      const refund = this.round2(amountPaid - amountDue);
-      payment.refundedAmount = this.round2(
-        Number(payment.refundedAmount ?? 0) + refund,
-      ) as any;
-      payment.refundedAt = new Date();
+      this.releaseMoneyFromPayment(
+        payment,
+        this.round2(amountPaid - amountDue),
+        'credit',
+      );
       amountPaid = amountDue;
       payment.amountPaid = amountDue as any;
     }
@@ -1598,6 +1810,12 @@ export class PaymentsService {
     else payment.status = PaymentStatus.UNPAID;
 
     await this.paymentRepo.save(payment);
+    if (Number(payment.creditAmount ?? 0) > 0) {
+      await this.applyStudentCredit(payment.studentId, currentUser?.userId);
+    }
+    void this.triggerTeacherEarningsRecalcForPayment(payment.id).catch(
+      () => undefined,
+    );
 
     await this.studentEvents.log({
       studentId: payment.studentId,
@@ -2988,18 +3206,15 @@ export class PaymentsService {
 
       const { dueDate, hardDueDate } = this.computeDueDates(forMonth, timezone);
 
-      const prevPaid = Number(p.amountPaid ?? 0);
-      const prevRefunded = Number(p.refundedAmount ?? 0);
-
-      let newPaid = prevPaid;
-      let newRefunded = prevRefunded;
-      let refundedAt: Date | null = p.refundedAt ?? null;
-
+      let newPaid = Number(p.amountPaid ?? 0);
+      // O'qilmagan darslar puli — kredit (boshqa qarzlarga o'tadi).
       if (newPaid > amountDue) {
-        const refund = this.round2(newPaid - amountDue);
-        newRefunded = this.round2(newRefunded + refund);
+        this.releaseMoneyFromPayment(
+          p,
+          this.round2(newPaid - amountDue),
+          'credit',
+        );
         newPaid = amountDue;
-        refundedAt = new Date();
       }
 
       let newStatus = p.status;
@@ -3012,8 +3227,6 @@ export class PaymentsService {
       p.lessonsExcused = lessonsExcused;
       p.amountDue = amountDue as any;
       p.amountPaid = newPaid as any;
-      p.refundedAmount = newRefunded as any;
-      p.refundedAt = refundedAt as any;
       p.status = newStatus;
       p.dueDate = dueDate as any;
       p.hardDueDate = hardDueDate as any;
@@ -3027,6 +3240,9 @@ export class PaymentsService {
       for (const p of toSave) {
         // Do not block STOPPED flow on payroll calculations
         void this.triggerTeacherEarningsRecalcForPayment(p.id).catch(() => {});
+      }
+      if (toSave.some((p) => Number(p.creditAmount ?? 0) > 0)) {
+        await this.applyStudentCredit(studentId);
       }
     }
   }
@@ -3050,7 +3266,7 @@ export class PaymentsService {
   async adjustPaymentsForStudentLeftGroup(
     studentId: number,
     groupId: number,
-    opts?: { leftAt?: string; mode?: 'refund' | 'release' },
+    opts?: { leftAt?: string; mode?: 'credit' | 'release' },
   ): Promise<{
     releasedAmount: number;
     /** Qaysi to'lov qatoridan qancha pul bo'shagani (qoldiqni qaytarish uchun). */
@@ -3060,7 +3276,7 @@ export class PaymentsService {
     this.joinedAtCache.clear();
     this.enrollmentsService.clearCache();
 
-    const mode = opts?.mode ?? 'refund';
+    const mode = opts?.mode ?? 'credit';
     // Chiqish oyidan boshlab qayta hisoblaymiz. Sana berilmasa — joriy oy
     // (eski xatti-harakat: "bugun chiqdi").
     const fromMonth = dayjs(opts?.leftAt ?? undefined)
@@ -3123,8 +3339,7 @@ export class PaymentsService {
           // Pul ham, chek ham yo'q -> to'lovni butunlay o'chiramiz.
           toDeleteIds.push(p.id);
         } else if (amountPaid === 0) {
-          // Tasdiq kutayotgan chek bor: qator qoladi (qarz 0), chek
-          // tasdiqlansa pul qaytariladigan bo'lib tushadi.
+          // Chek bor (pul boshqa joyga o'tgan / rad etilgan): qator qoladi.
           p.amountDue = 0 as any;
           p.lessonsPlanned = lessonsPlanned;
           p.lessonsBillable = 0;
@@ -3180,27 +3395,31 @@ export class PaymentsService {
     for (const p of toSave) {
       void this.triggerTeacherEarningsRecalcForPayment(p.id).catch(() => {});
     }
+    // Guruhdan chiqqan o'quvchining ortiqcha puli — boshqa qarzlariga (kredit).
+    if (mode === 'credit' && releasedAmount > 0) {
+      await this.applyStudentCredit(studentId);
+    }
 
     return { releasedAmount, released };
   }
 
   /**
-   * To'lov qatoridan pulni "bo'shatadi": `refund` — o'quvchiga qaytariladigan
-   * pul, `release` — boshqa guruh to'loviga ko'chiriladigan pul. Ikkalasi
-   * alohida ustunlarda saqlanadi, chunki birinchisida pul kassadan chiqadi,
-   * ikkinchisida esa markazda qoladi.
+   * To'lov qatoridan pulni "bo'shatadi": `credit` — o'quvchining kredit
+   * balansi (keyin `applyStudentCredit` boshqa qarzlariga o'tkazadi),
+   * `release` — boshqa guruh to'loviga ko'chiriladigan pul. Pul hech qachon
+   * avtomatik `refundedAmount` ga yozilmaydi — u faqat kassir "pulni
+   * qaytardim" deganda (`refundStudentCredit`).
    */
   private releaseMoneyFromPayment(
     payment: Payment,
     amount: number,
-    mode: 'refund' | 'release',
+    mode: 'credit' | 'release',
   ) {
     if (amount <= 0) return;
-    if (mode === 'refund') {
-      payment.refundedAmount = this.round2(
-        Number(payment.refundedAmount ?? 0) + amount,
+    if (mode === 'credit') {
+      payment.creditAmount = this.round2(
+        Number(payment.creditAmount ?? 0) + amount,
       ) as any;
-      payment.refundedAt = new Date() as any;
     } else {
       payment.transferredOutAmount = this.round2(
         Number(payment.transferredOutAmount ?? 0) + amount,
@@ -3418,13 +3637,14 @@ export class PaymentsService {
       performedById: args.performedById ?? null,
     });
 
-    // Yangi guruhda yopadigan qarz qolmadi -> qolgan pul o'quvchining haqi
-    // bo'lib qoladi (naqd qaytariladi). Uni qaysi qatordan chiqqan bo'lsa
-    // o'shanga, oxirgisidan boshlab qaytarib yozamiz.
-    let toRefund = leftover;
-    for (let i = released.length - 1; i >= 0 && toRefund > 0; i--) {
+    // Yangi guruhda yopadigan qarz qolmadi -> qolgan pul o'quvchining kredit
+    // balansi bo'ladi (avtomatik qaytarilmaydi): avval boshqa ochiq qarzlariga
+    // o'tadi, qolsa keyingi oylarni kutadi. Qaysi qatordan chiqqan bo'lsa
+    // o'shanga, oxirgisidan boshlab yozamiz.
+    let toCredit = leftover;
+    for (let i = released.length - 1; i >= 0 && toCredit > 0; i--) {
       const { paymentId, amount } = released[i];
-      const part = Math.min(amount, toRefund);
+      const part = Math.min(amount, toCredit);
       const source = await this.paymentRepo.findOne({
         where: { id: paymentId },
       });
@@ -3432,75 +3652,32 @@ export class PaymentsService {
       source.transferredOutAmount = this.round2(
         Math.max(0, Number(source.transferredOutAmount ?? 0) - part),
       ) as any;
-      source.refundedAmount = this.round2(
-        Number(source.refundedAmount ?? 0) + part,
+      source.creditAmount = this.round2(
+        Number(source.creditAmount ?? 0) + part,
       ) as any;
-      source.refundedAt = new Date() as any;
       await this.paymentRepo.save(source);
-      toRefund = this.round2(toRefund - part);
+      toCredit = this.round2(toCredit - part);
     }
+    const creditApplied =
+      leftover > 0
+        ? await this.applyStudentCredit(studentId, args.performedById)
+        : 0;
 
     return {
       releasedAmount,
-      carriedOverAmount: applied,
-      refundedAmount: leftover,
+      carriedOverAmount: this.round2(applied + creditApplied),
+      // Avtomatik qaytarish yo'q; maydon eski javob shakli uchun (har doim 0).
+      refundedAmount: 0,
     };
   }
 
   /**
-   * Qatorlarning `refundedAmount` idagi summani "keyingi oylarga o'tadigan"
-   * pulga (`creditAmount`) aylantiradi va darhol o'quvchining ochiq keyingi
-   * oylariga qo'llaydi. Joy bo'lmasa (keyingi oy qatori hali yo'q) pul
-   * `creditAmount` da kutib turadi — kunlik cron oy ochilganda o'tkazadi.
-   */
-  async carryRefundsForward(
-    studentId: number,
-    items: { paymentId: number; amount: number }[],
-    performedById?: number | null,
-  ): Promise<{ carried: number; applied: number; waiting: number }> {
-    let carried = 0;
-    for (const { paymentId, amount } of items) {
-      const want = this.round2(Number(amount ?? 0));
-      if (want <= 0) continue;
-      // Atomik: refundedAmount dan ko'pi ko'chmaydi.
-      const res = returningRows<{ moved: string }>(
-        await this.dataSource.query(
-          `WITH old AS (
-             SELECT "id", "refundedAmount" AS r FROM "payments"
-              WHERE "id" = $1 AND "studentId" = $3 AND "refundedAmount" > 0
-              FOR UPDATE
-           )
-           UPDATE "payments" p
-              SET "creditAmount" = p."creditAmount" + LEAST(old.r, $2),
-                  "refundedAmount" = p."refundedAmount" - LEAST(old.r, $2),
-                  "refundedAt" = CASE WHEN old.r - LEAST(old.r, $2) > 0
-                                      THEN p."refundedAt" ELSE NULL END
-             FROM old WHERE p."id" = old."id"
-        RETURNING LEAST(old.r, $2) AS "moved"`,
-          [paymentId, want, studentId],
-        ),
-      );
-      carried = this.round2(carried + Number(res[0]?.moved ?? 0));
-    }
-    const applied = await this.applyStudentCredit(studentId, performedById);
-    const [row] = await this.dataSource.query(
-      `SELECT COALESCE(SUM("creditAmount"), 0) AS "waiting"
-         FROM "payments" WHERE "studentId" = $1`,
-      [studentId],
-    );
-    return {
-      carried,
-      applied,
-      waiting: this.round2(Number(row?.waiting ?? 0)),
-    };
-  }
-
-  /**
-   * O'quvchining `creditAmount` dagi pulini keyingi ochiq oylariga ko'chirish
-   * cheki bilan yozadi (avval o'sha guruhning keyingi oylari, keyin boshqa
-   * guruhlarniki; eski oydan boshlab). Manba qatorda `creditAmount` kamayib,
-   * `transferredOutAmount` oshadi — pul kassadan chiqmagan, o'tkazilgan.
-   * Qarzdan tasdiq kutayotgan chek ayiriladi (ortiqcha yopilmasin).
+   * O'quvchining `creditAmount` dagi (ortiqcha) pulini uning BOSHQA ochiq
+   * qarzlariga — eskidan yangiga (oy teng bo'lsa avval o'sha guruh) —
+   * ko'chirish cheki (`transferFromPaymentId`) bilan yozadi. Manba qatorda
+   * `creditAmount` kamayib, `transferredOutAmount` oshadi — pul kassadan
+   * chiqmagan, o'tkazilgan. Qarz qolmasa pul `creditAmount` da (o'quvchining
+   * kredit balansi) kutib turadi — kunlik cron yangi oy ochilganda o'tkazadi.
    * @returns qo'llangan summa
    */
   async applyStudentCredit(
@@ -3521,20 +3698,15 @@ export class PaymentsService {
         .where('p.studentId = :studentId', { studentId })
         .andWhere('p.id != :id', { id: source.id })
         .andWhere('p.status != :paid', { paid: PaymentStatus.PAID })
-        .andWhere('p.forMonth > :month', { month: source.forMonth })
-        .orderBy(
+        .orderBy('p.forMonth', 'ASC')
+        .addOrderBy(
           `CASE WHEN p.groupId = ${Number(source.groupId) || 0} THEN 0 ELSE 1 END`,
         )
-        .addOrderBy('p.forMonth', 'ASC')
+        .addOrderBy('p.id', 'ASC')
         .getMany();
-      const pending = await this.getPendingSumByPayment(
-        targets.map((t) => t.id),
-      );
       for (const target of targets) {
         const gap = this.round2(
-          Number(target.amountDue ?? 0) -
-            Number(target.amountPaid ?? 0) -
-            (pending.get(target.id) ?? 0),
+          Number(target.amountDue ?? 0) - Number(target.amountPaid ?? 0),
         );
         if (gap <= 0) continue;
         // Avval manbadan atomik "olib qo'yamiz" — parallel chaqiruv (cron +
@@ -3561,7 +3733,7 @@ export class PaymentsService {
           payment: target,
           amount: chunk,
           fromPaymentId: source.id,
-          comment: "Ortiqcha pul keyingi oyga o'tkazildi",
+          comment: "Ortiqcha pul boshqa qarzga o'tkazildi",
           performedById: performedById ?? null,
         });
         await this.applyConfirmedMoneyToPayment({
@@ -3574,6 +3746,73 @@ export class PaymentsService {
       }
     }
     return applied;
+  }
+
+  /**
+   * Kassir "pulni qaytardim" deydi: o'quvchining kredit balansidan (hali
+   * hech qaysi qarzga o'tmagan ortiqcha pul) `amount` so'mni (berilmasa —
+   * hammasini) `refundedAmount` ga yozadi. `refundedAmount` ga faqat shu
+   * yo'l bilan yoziladi — tizim pulni o'zi qaytarilgan deb belgilamaydi.
+   */
+  async refundStudentCredit(
+    studentId: number,
+    amountInput: number | undefined,
+  ): Promise<{ refunded: number; creditLeft: number }> {
+    // Avval qarzlarga o'tadigani o'tsin — qarzi bor o'quvchiga pul qaytmaydi.
+    await this.applyStudentCredit(studentId);
+    const rows = await this.paymentRepo
+      .createQueryBuilder('p')
+      .where('p.studentId = :studentId', { studentId })
+      .andWhere('p.creditAmount > 0')
+      .orderBy('p.forMonth', 'ASC')
+      .getMany();
+    const available = this.round2(
+      rows.reduce((sum, r) => sum + Number(r.creditAmount ?? 0), 0),
+    );
+    const want =
+      amountInput == null ? available : this.round2(Number(amountInput));
+    if (!(want > 0)) {
+      throw new BadRequestException(`Qaytariladigan ortiqcha pul yo'q`);
+    }
+    if (want > available) {
+      throw new BadRequestException(
+        `Maksimal qaytarish mumkin bo'lgan summa: ${available}`,
+      );
+    }
+    let left = want;
+    for (const r of rows) {
+      if (left <= 0) break;
+      const moved = returningRows<{ moved: string }>(
+        await this.dataSource.query(
+          `WITH old AS (
+             SELECT "id", "creditAmount" AS c FROM "payments"
+              WHERE "id" = $1 AND "creditAmount" > 0 FOR UPDATE
+           )
+           UPDATE "payments" p
+              SET "creditAmount" = p."creditAmount" - LEAST(old.c, $2),
+                  "refundedAmount" = p."refundedAmount" + LEAST(old.c, $2),
+                  "refundedAt" = NOW()
+             FROM old WHERE p."id" = old."id"
+        RETURNING LEAST(old.c, $2) AS "moved"`,
+          [r.id, left],
+        ),
+      );
+      left = this.round2(left - Number(moved[0]?.moved ?? 0));
+    }
+    return {
+      refunded: this.round2(want - left),
+      creditLeft: this.round2(available - (want - left)),
+    };
+  }
+
+  /** O'quvchining hali hech qaysi qarzga o'tmagan ortiqcha puli (kredit). */
+  async studentCreditBalance(studentId: number): Promise<number> {
+    const [row] = await this.dataSource.query(
+      `SELECT COALESCE(SUM("creditAmount"), 0) AS "c"
+         FROM "payments" WHERE "studentId" = $1`,
+      [studentId],
+    );
+    return this.round2(Number(row?.c ?? 0));
   }
 
   /** Kunlik cron: kutib turgan barcha `creditAmount` larni o'tkazadi. */
@@ -3889,10 +4128,11 @@ export class PaymentsService {
    * To'lov qatorlarini qayta hisoblaydi.
    * - dars qolmagan oylar (guruh tugagan, o'quvchi chiqib ketgan) o'chiriladi,
    *   agar ular bo'yicha pul ham, cheki ham bo'lmasa; pul to'langan bo'lsa
-   *   qarz 0 ga tushadi va pul `refundedAmount` ga o'tadi;
+   *   qarz 0 ga tushadi va pul `creditAmount` ga o'tadi;
    * - qolganlari joriy sana/jadval/narx/chegirma bo'yicha yangilanadi;
-   *   yangi qarz to'langan puldan kam bo'lsa farq `refundedAmount` ga
-   *   yoziladi (jimgina kesib tashlanmaydi).
+   *   yangi qarz to'langan puldan kam bo'lsa farq `creditAmount` ga
+   *   yoziladi (jimgina kesilmaydi, avtomatik qaytarilmaydi) va oxirida
+   *   o'quvchining boshqa ochiq qarzlariga o'tkaziladi.
    * - PAID qatorlar (faqat `includePaid` bilan keladi) faqat dars soni
    *   KAMAYGANDA qayta hisoblanadi (guruh erta yopildi) — narx/chegirma
    *   o'zgarishi to'liq to'langan oyga tegmaydi.
@@ -3929,13 +4169,13 @@ export class PaymentsService {
     // tasdiqlangan chekni ustidan yozib yubormaslik uchun).
     const readMoney = new Map<
       number,
-      { paid: number; refunded: number; registry: string }
+      { paid: number; credit: number; registry: string }
     >();
     const snapshot = (p: any) =>
       [
         Number(p.amountDue ?? 0),
         Number(p.amountPaid ?? 0),
-        Number(p.refundedAmount ?? 0),
+        Number(p.creditAmount ?? 0),
         p.lessonsPlanned ?? null,
         p.lessonsBillable ?? null,
         p.lessonsExcused ?? null,
@@ -3953,7 +4193,7 @@ export class PaymentsService {
       if (!p.group.schedules?.length) continue;
       readMoney.set(p.id, {
         paid: Number(p.amountPaid ?? 0),
-        refunded: Number(p.refundedAmount ?? 0),
+        credit: Number(p.creditAmount ?? 0),
         registry: `${p.isRegistry ? 1 : 0}|${Number(p.registryAmount ?? 0)}`,
       });
       before.set(p.id, snapshot(p));
@@ -4042,22 +4282,21 @@ export class PaymentsService {
         this.releaseMoneyFromPayment(
           p,
           this.round2(newAmountPaid - newDue),
-          'refund',
+          'credit',
         );
         newAmountPaid = newDue;
-      } else if (newAmountPaid < newDue && Number(p.refundedAmount ?? 0) > 0) {
+      } else if (newAmountPaid < newDue && Number(p.creditAmount ?? 0) > 0) {
         // Qarz qayta oshdi (pauza bekor qilindi, tugash sanasi uzaytirildi,
-        // xato tuzatildi): shu oy uchun avval "qaytariladigan" deb yozilgan pul
-        // o'quvchining haqi sifatida shu qarzni yopishga qaytadi — aks holda
-        // o'quvchi ham qarzdor, ham qaytariladigan pulga ega bo'lib qolardi.
+        // xato tuzatildi): shu qatorda hali hech qayerga o'tmagan kredit
+        // avval shu qarzni yopishga qaytadi. Qo'lda qaytarilgan pul
+        // (`refundedAmount`) — kassadan chiqqan, unga tegilmaydi.
         const reclaim = this.round2(
-          Math.min(Number(p.refundedAmount ?? 0), newDue - newAmountPaid),
+          Math.min(Number(p.creditAmount ?? 0), newDue - newAmountPaid),
         );
         newAmountPaid = this.round2(newAmountPaid + reclaim);
-        p.refundedAmount = this.round2(
-          Number(p.refundedAmount ?? 0) - reclaim,
+        p.creditAmount = this.round2(
+          Number(p.creditAmount ?? 0) - reclaim,
         ) as any;
-        if (Number(p.refundedAmount) <= 0) p.refundedAt = null;
       }
 
       const { dueDate, hardDueDate } = this.computeDueDates(forMonth, timezone);
@@ -4115,6 +4354,7 @@ export class PaymentsService {
     // marta va ketma-ket qayta hisoblanadi (parallel yuzlab hisob pg pool'ni
     // to'ldirib, carryover'ni ikki marta yozishi mumkin edi).
     const earningsKeys = new Set<string>();
+    const creditStudents = new Set<number>();
     for (const p of toSave as any[]) {
       const read = readMoney.get(p.id)!;
       const saved = await this.dataSource.transaction(async (m) => {
@@ -4129,7 +4369,7 @@ export class PaymentsService {
         // tegmaymiz (keyingi qayta hisoblash yangi holatdan qiladi).
         if (
           Number(locked.amountPaid ?? 0) !== read.paid ||
-          Number(locked.refundedAmount ?? 0) !== read.refunded
+          Number(locked.creditAmount ?? 0) !== read.credit
         ) {
           return false;
         }
@@ -4139,8 +4379,7 @@ export class PaymentsService {
           lessonsExcused: p.lessonsExcused,
           amountDue: p.amountDue,
           amountPaid: p.amountPaid,
-          refundedAmount: p.refundedAmount,
-          refundedAt: p.refundedAt ?? null,
+          creditAmount: p.creditAmount,
           status: p.status,
           dueDate: p.dueDate,
           hardDueDate: p.hardDueDate,
@@ -4162,6 +4401,17 @@ export class PaymentsService {
           `${p.groupId}|${dayjs(p.forMonth).format('YYYY-MM-01')}`,
         );
       }
+      if (saved && Number(p.creditAmount ?? 0) > read.credit) {
+        creditStudents.add(p.studentId);
+      }
+    }
+    // Qayta hisobda ortgan pul — o'quvchining boshqa ochiq qarzlariga.
+    for (const studentId of creditStudents) {
+      await this.applyStudentCredit(studentId).catch((e) =>
+        this.logger.warn(
+          `Credit apply failed student=${studentId}: ${(e as any)?.message ?? e}`,
+        ),
+      );
     }
     if (earningsKeys.size) {
       void (async () => {
@@ -4974,21 +5224,15 @@ export class PaymentsService {
       throw new BadRequestException('centerId is required');
     }
 
-    // Tasdiqlash kutayotgan cheklar summasi (qator bo'yicha).
+    // Tasdiqlash kutayotgan cheklar summasi (qator bo'yicha) — faqat filtr.
+    // Status/qarz `amountPaid` dan: tasdiq kutayotgan pul ham to'langan
+    // (`paid-money.ts`), alohida ayirilmaydi.
     const pendingSql = `(SELECT COALESCE(SUM(r.amount), 0) FROM payment_receipts r
         WHERE r."paymentId" = payments.id AND r.status = :pendingStatus)`;
-    // O'quvchi oy pulini to'liq topshirgan (tasdiqlangan + tasdiq kutayotgan):
-    // undan boshqa hech narsa olinmaydi — bu qator endi reception javobgarligida.
-    const handedOverSql = `(payments."amountPaid" + ${pendingSql} >= payments."amountDue")`;
     const pendingParams = { pendingStatus: PaymentReceiptStatus.PENDING };
 
     if (status) {
       query.andWhere('payments.status = :status', { status });
-      // "To'lanmagan"/"Qisman" — o'quvchidan hali olinadigan qatorlar. Pulni
-      // to'liq topshirib, tasdiq kutayotganlar "Tasdiqlash kutilmoqda" filtrida.
-      if (status !== PaymentStatus.PAID) {
-        query.andWhere(`NOT ${handedOverSql}`, pendingParams);
-      }
     }
 
     if (pendingOnly) {
@@ -5030,8 +5274,6 @@ export class PaymentsService {
       query.andWhere('payments.hardDueDate IS NOT NULL');
       query.andWhere('payments.status != :paid', { paid: PaymentStatus.PAID });
       query.andWhere('payments.hardDueDate < CURRENT_DATE');
-      // Pulni topshirgan (tasdiq kutayotgan) o'quvchi kechikkan emas.
-      query.andWhere(`NOT ${handedOverSql}`, pendingParams);
     }
 
     // Oraliq bo'yicha filter: to'lov OYI (forMonth) oraliqqa tushsa oladi.
@@ -5102,12 +5344,14 @@ export class PaymentsService {
         };
 
         const amountDue = Number(p.amountDue ?? 0);
-        const amountPaid = Number(p.amountPaid ?? 0);
-        // Kassa qarzi: faqat TASDIQLANGAN pul ayiriladi.
+        // To'langan pul (`paid-money.ts`) — tasdiq kutayotgani ham ichida.
+        const receivedAmount = this.round2(Number(p.amountPaid ?? 0));
+        // Ko'rinish uchun: tasdiqlangan va hali tasdiq kutayotgan qism.
+        const { confirmed: amountPaid, pending: pendingAmount } =
+          splitPaidForView(receivedAmount, pending.pendingAmount);
+        // Kassa qarzi (ko'rinish): tasdiqlanmagan pul ayirilmagan.
         const remainingAmount = this.round2(amountDue - amountPaid);
-        // O'quvchi haqiqatda topshirgan pul (tasdiqlangan + reception qo'lidagi).
-        const receivedAmount = this.round2(amountPaid + pending.pendingAmount);
-        // O'quvchidan hali olinishi kerak bo'lgan summa.
+        // O'quvchidan hali olinishi kerak bo'lgan summa (qarz).
         const payableNow = this.round2(Math.max(0, amountDue - receivedAmount));
         // Pulni to'liq topshirgan (tasdiq kutayotgan) o'quvchi kechikkan emas.
         const isOverdue =
@@ -5137,11 +5381,12 @@ export class PaymentsService {
             ? dayjs(p.hardDueDate).format('YYYY-MM-DD')
             : null,
           isOverdue,
+          amountPaid,
           remainingAmount,
           receivedAmount,
           payableNow,
           refundedAmount: Number((p as any).refundedAmount ?? 0),
-          pendingAmount: pending.pendingAmount,
+          pendingAmount,
           hasPendingReceipt: pending.pendingReceiptsCount > 0,
           pendingReceiptsCount: pending.pendingReceiptsCount,
           discountPercentApplied: discount.percent,
@@ -5516,9 +5761,11 @@ export class PaymentsService {
       })
       .getRawOne<{ pendingAmount: string; pendingReceiptsCount: string }>();
 
-    const pendingAmount = Number(pendingRaw?.pendingAmount ?? 0);
-    const currentAmountPaid = Number(payment.amountPaid ?? 0);
-    const totalPaid = currentAmountPaid + pendingAmount;
+    // To'langan pul (`paid-money.ts`) — tasdiq kutayotgani ham ichida;
+    // ko'rinish uchun ikkiga ajratiladi.
+    const totalPaid = this.round2(Number(payment.amountPaid ?? 0));
+    const { confirmed: currentAmountPaid, pending: pendingAmount } =
+      splitPaidForView(totalPaid, Number(pendingRaw?.pendingAmount ?? 0));
     const remainingAmount = this.round2(Math.max(0, amountDue - totalPaid));
 
     return {
@@ -5607,13 +5854,13 @@ export class PaymentsService {
     payment.registryAmount = registryAmount as any;
     payment.registryLessons = registryLessons;
 
-    // Yangi qarzdan ortiq to'langan pul — qaytariladigan pul (yo'qolmaydi).
+    // Yangi qarzdan ortiq to'langan pul — kredit (boshqa qarzlarga o'tadi).
     let currentPaid = Number(payment.amountPaid ?? 0);
     if (currentPaid > amountDue) {
       this.releaseMoneyFromPayment(
         payment,
         this.round2(currentPaid - amountDue),
-        'refund',
+        'credit',
       );
       currentPaid = amountDue;
       payment.amountPaid = amountDue as any;
@@ -5621,6 +5868,9 @@ export class PaymentsService {
     payment.status = this.statusFor(currentPaid, amountDue);
 
     const saved = await this.paymentRepo.save(payment);
+    if (Number(saved.creditAmount ?? 0) > 0) {
+      await this.applyStudentCredit(saved.studentId);
+    }
 
     // Trigger teacher earnings recalculation
     void this.triggerTeacherEarningsRecalcForPayment(saved.id).catch(() => {});
@@ -5643,8 +5893,6 @@ export class PaymentsService {
       !!hardDue && today > hardDue && payment.status !== PaymentStatus.PAID;
 
     const amountDue = Number((payment as any).amountDue ?? 0);
-    const amountPaid = Number((payment as any).amountPaid ?? 0);
-    const remainingAmount = this.round2(amountDue - amountPaid);
 
     const pendingRaw = await this.receiptRepo
       .createQueryBuilder('r')
@@ -5656,10 +5904,15 @@ export class PaymentsService {
       .andWhere('r.status = :status', { status: PaymentReceiptStatus.PENDING })
       .getRawOne<{ pendingAmount: string; pendingReceiptsCount: string }>();
 
-    const pendingAmount = Number(pendingRaw?.pendingAmount ?? 0);
     const pendingReceiptsCount = Number(pendingRaw?.pendingReceiptsCount ?? 0);
-    // O'quvchi topshirgan pul (tasdiqlangan + tasdiq kutayotgan) va qolgan qarzi.
-    const receivedAmount = this.round2(amountPaid + pendingAmount);
+    // To'langan pul (`paid-money.ts`) va qolgan qarz; ko'rinish uchun
+    // tasdiqlangan / tasdiq kutayotgan qismga ajratiladi.
+    const receivedAmount = this.round2(Number(payment.amountPaid ?? 0));
+    const { confirmed: amountPaid, pending: pendingAmount } = splitPaidForView(
+      receivedAmount,
+      Number(pendingRaw?.pendingAmount ?? 0),
+    );
+    const remainingAmount = this.round2(amountDue - amountPaid);
     const payableNow = this.round2(Math.max(0, amountDue - receivedAmount));
 
     const forMonth = (payment as any).forMonth
@@ -5691,6 +5944,9 @@ export class PaymentsService {
         ? dayjs((payment as any).hardDueDate).format('YYYY-MM-DD')
         : null,
       isOverdue,
+      // Ko'rinish: `amountPaid` — admin tasdiqlagan qism, `receivedAmount` —
+      // hisobdagi to'langan pul (tasdiq kutayotgani ham), `payableNow` — qarz.
+      amountPaid,
       remainingAmount,
       receivedAmount,
       payableNow,

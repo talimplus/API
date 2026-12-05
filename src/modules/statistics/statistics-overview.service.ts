@@ -7,6 +7,7 @@ import {
   EXPENSE_DAY,
   INCOME_DAY,
   RECEIPT_OTHER_MONTH,
+  ROW_CONFIRMED,
   ROW_PENDING,
   STATS_TIMEZONE,
   num,
@@ -107,7 +108,7 @@ export class StatisticsOverviewService {
         ),
         this.ds.query(
           `WITH rows AS (
-           SELECT p."studentId", p."amountDue" AS due, p."amountPaid" AS paid, ${ROW_PENDING} AS pending
+           SELECT p."studentId", p."amountDue" AS due, ${ROW_CONFIRMED} AS paid, ${ROW_PENDING} AS pending
              FROM payments p
              JOIN students s ON s.id = p."studentId"
              JOIN centers c ON c.id = s."centerId"

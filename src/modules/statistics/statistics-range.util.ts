@@ -1,3 +1,4 @@
+import { pendingPartSql } from '@/modules/payments/paid-money';
 import { BadRequestException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { dayjs } from '@/shared/utils/dayjs';
@@ -108,8 +109,15 @@ export const EXPENSE_DAY = `(CASE WHEN date_trunc('month', e."createdAt")::date 
   THEN e."createdAt"::date ELSE e."forMonth" END)`;
 
 /** Bitta to'lov qatorining tasdiq kutayotgan cheklari. */
-export const ROW_PENDING = `(SELECT COALESCE(SUM(pr.amount), 0) FROM payment_receipts pr
-  WHERE pr."paymentId" = p.id AND pr.status = 'pending')`;
+/**
+ * Qatordagi to'langan pulning hali tasdiq kutayotgan qismi (ko'rinish uchun).
+ * `amountPaid` uni o'z ichiga oladi (`payments/paid-money.ts`) — hisobotda
+ * "to'langan (tasdiqlangan)" = `ROW_CONFIRMED`, "tasdiq kutilmoqda" = `ROW_PENDING`,
+ * qarz = `amountDue − ROW_CONFIRMED − ROW_PENDING` = `amountDue − amountPaid`.
+ */
+export const ROW_PENDING = pendingPartSql('p');
+/** Admin tasdiqlagan qism. */
+export const ROW_CONFIRMED = `(p."amountPaid" - ${ROW_PENDING})`;
 
 export const num = (v: unknown): number => Number(v ?? 0);
 

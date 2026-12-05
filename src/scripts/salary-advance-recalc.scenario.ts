@@ -503,7 +503,10 @@ async function main() {
     role: UserRole.TEACHER,
     organizationId: ORG,
   } as any;
+  // Pending chek ham to'langan (payments/paid-money.ts): ustama fon hisobida
+  // oshadi — prognoz `calculated + to'lanmagan` (kutilayotgani ichida).
   await payments.submitReceipt(n2, 100000, TEACHER_USER); // pending
+  await new Promise((r) => setTimeout(r, 500));
   const f9: any = await details.forecast(ORG, TEACHER, CUR);
   check(
     "9i. prognoz: kutilmoqda 50 000, to'lanmagan 3 909 846.15, taxminan 5 000 000",

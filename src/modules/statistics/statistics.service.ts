@@ -1,3 +1,4 @@
+import { pendingPartSql } from '@/modules/payments/paid-money';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { dayjs } from '@/shared/utils/dayjs';
@@ -18,12 +19,14 @@ import { Center } from '@/modules/centers/entities/centers.entity';
 import { StudentStatus } from '@/common/enums/students-status.enums';
 import { DashboardMonthRow } from '@/modules/statistics/dto/dashboard-response.dto';
 
-/** Bitta to'lov qatorining tasdiqlash kutayotgan cheklari summasi. */
-const PENDING_SQL = `(SELECT COALESCE(SUM(r.amount), 0) FROM payment_receipts r
-  WHERE r."paymentId" = p.id AND r.status = :pendingStatus)`;
-
-/** O'quvchi oy pulini to'liq topshirgan (tasdiqlangan + tasdiq kutayotgan). */
-const HANDED_OVER_SQL = `(p.amountPaid + ${PENDING_SQL} >= p.amountDue)`;
+/**
+ * Qatordagi to'langan pulning hali tasdiq kutayotgan qismi (ko'rinish uchun).
+ * `amountPaid` uni o'z ichiga oladi (`payments/paid-money.ts`): qarz =
+ * `amountDue − amountPaid`. Dashboard "to'langan (tasdiqlangan)" va
+ * "tasdiq kutilmoqda" ni alohida ko'rsatadi — `CONFIRMED_SQL` + `PENDING_SQL`.
+ */
+const PENDING_SQL = pendingPartSql('p');
+const CONFIRMED_SQL = `(p.amountPaid - ${PENDING_SQL})`;
 
 /**
  * Oylik hisoboti (`salary-math` bilan bir xil): xodim topgani = oylik +
@@ -149,27 +152,24 @@ export class StatisticsService {
       .createQueryBuilder('p')
       .select([
         'COALESCE(SUM(p.amountDue), 0) as "amountDue"',
-        'COALESCE(SUM(p.amountPaid), 0) as "amountPaid"',
-        'COALESCE(SUM(p.amountDue - p.amountPaid), 0) as "remainingAmount"',
+        `COALESCE(SUM(${CONFIRMED_SQL}), 0) as "amountPaid"`,
+        `COALESCE(SUM(p.amountDue - ${CONFIRMED_SQL}), 0) as "remainingAmount"`,
         'COALESCE(SUM(p.refundedAmount), 0) as "refundedAmount"',
         // Reception olgan, admin hali tasdiqlamagan pul (shu oylar uchun).
         `COALESCE(SUM(${PENDING_SQL}), 0) as "pendingAmount"`,
         `SUM(CASE WHEN ${PENDING_SQL} > 0 THEN 1 ELSE 0 END) as "pendingCount"`,
-        // O'quvchilardan hali olinadigan pul: qarzdan tasdiq kutayotgani ayiriladi.
-        `COALESCE(SUM(GREATEST(0, p.amountDue - p.amountPaid - ${PENDING_SQL})), 0) as "collectableAmount"`,
+        // O'quvchilardan hali olinadigan pul (haqiqiy qarz).
+        `COALESCE(SUM(GREATEST(0, p.amountDue - p.amountPaid)), 0) as "collectableAmount"`,
         'COUNT(p.id) as "totalCount"',
         `SUM(CASE WHEN p.status = '${PaymentStatus.PAID}' THEN 1 ELSE 0 END) as "paidCount"`,
-        // To'lovlar ro'yxati filtri bilan bir xil: pulni to'liq topshirib,
-        // tasdiq kutayotgan qator "qisman/to'lanmagan" emas (pendingCount da).
-        `SUM(CASE WHEN p.status = '${PaymentStatus.PARTIAL}' AND NOT ${HANDED_OVER_SQL} THEN 1 ELSE 0 END) as "partialCount"`,
-        `SUM(CASE WHEN p.status = '${PaymentStatus.UNPAID}' AND NOT ${HANDED_OVER_SQL} THEN 1 ELSE 0 END) as "unpaidCount"`,
+        `SUM(CASE WHEN p.status = '${PaymentStatus.PARTIAL}' THEN 1 ELSE 0 END) as "partialCount"`,
+        `SUM(CASE WHEN p.status = '${PaymentStatus.UNPAID}' THEN 1 ELSE 0 END) as "unpaidCount"`,
       ])
       .leftJoin('p.student', 's')
       .leftJoin('s.center', 'sc')
       .where(studentScope.clause, studentScope.params)
       .andWhere('p.forMonth >= :fromMonthStart', { fromMonthStart })
-      .andWhere('p.forMonth < :endExclusive', { endExclusive })
-      .setParameter('pendingStatus', PaymentReceiptStatus.PENDING);
+      .andWhere('p.forMonth < :endExclusive', { endExclusive });
 
     const expensesAggQb = this.expenseRepo
       .createQueryBuilder('e')
@@ -227,8 +227,8 @@ export class StatisticsService {
       .select([
         `${monthOf('p.forMonth')} as "month"`,
         'COALESCE(SUM(p.amountDue), 0) as "amountDue"',
-        'COALESCE(SUM(p.amountPaid), 0) as "amountPaid"',
-        'COALESCE(SUM(p.amountDue - p.amountPaid), 0) as "remainingAmount"',
+        `COALESCE(SUM(${CONFIRMED_SQL}), 0) as "amountPaid"`,
+        `COALESCE(SUM(p.amountDue - ${CONFIRMED_SQL}), 0) as "remainingAmount"`,
         'COALESCE(SUM(p.refundedAmount), 0) as "refundedAmount"',
       ])
       .groupBy(monthOf('p.forMonth'));

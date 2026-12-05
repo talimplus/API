@@ -3116,7 +3116,8 @@ export class StudentsService {
   /**
    * O'quvchi BITTA guruhda o'qishni to'xtatadi: a'zolik `stopDate` da yopiladi,
    * shu guruh to'lovlari shu sanagacha qayta hisoblanadi (PAID ham — ortiqcha
-   * pul `refundedAmount` ga), qarz shu guruhda qoladi. Boshqa guruhlariga
+   * pul o'quvchining kreditiga, u boshqa qarzlariga o'tadi; avtomatik
+   * qaytarilmaydi), qarz shu guruhda qoladi. Boshqa guruhlariga
    * tegilmaydi. Tugamagan boshqa guruhi qolmasa — o'quvchi `stopped` bo'ladi
    * (`changeStatus` orqali), aks holda u guruhsiz "faol" bo'lib qolardi.
    */
@@ -3227,25 +3228,32 @@ export class StudentsService {
       groupId: group.id,
       stopDate,
       studentStopped: isLastGroup,
-      refundedAmount: Math.max(0, after.refunded - before.refunded),
+      // Ortiqcha pul: kredit bo'ldi / boshqa qarzlarga o'tdi (qaytarilmaydi).
+      creditAmount: Math.max(
+        0,
+        Math.round((after.released - before.released) * 100) / 100,
+      ),
       remainingDebt: after.debt,
     };
   }
 
-  /** O'quvchining bitta guruhdagi qaytarilgan puli va qolgan qarzi. */
+  /** O'quvchining bitta guruhdan bo'shagan (ortiqcha) puli va qolgan qarzi. */
   private async groupMoneyOf(studentId: number, groupId: number) {
     const row = await this.paymentRepo
       .createQueryBuilder('p')
-      .select('COALESCE(SUM(p.refundedAmount), 0)', 'refunded')
+      .select(
+        'COALESCE(SUM(p.creditAmount + p.transferredOutAmount), 0)',
+        'released',
+      )
       .addSelect(
         'COALESCE(SUM(GREATEST(p.amountDue - p.amountPaid, 0)), 0)',
         'debt',
       )
       .where('p.groupId = :groupId', { groupId })
       .andWhere('p.studentId = :studentId', { studentId })
-      .getRawOne<{ refunded: string; debt: string }>();
+      .getRawOne<{ released: string; debt: string }>();
     return {
-      refunded: Number(row?.refunded ?? 0),
+      released: Number(row?.released ?? 0),
       debt: Number(row?.debt ?? 0),
     };
   }

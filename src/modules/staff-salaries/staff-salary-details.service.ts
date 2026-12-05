@@ -1,3 +1,4 @@
+import { pendingPartSql } from '@/modules/payments/paid-money';
 import {
   BadRequestException,
   Injectable,
@@ -48,6 +49,8 @@ const fullName = (r: any, prefix: string) =>
  * Ish haqi sahifasidagi "batafsil hisob" (chek ko'rinishi) va ro'yxatdagi
  * o'tkazma izohlari. Faqat o'qiydi — hech narsa yozmaydi.
  */
+const PENDING = pendingPartSql('p');
+
 @Injectable()
 export class StaffSalaryDetailsService {
   constructor(
@@ -152,16 +155,15 @@ export class StaffSalaryDetailsService {
             `SELECT g."id" AS "groupId", g."name" AS "groupName",
                     COUNT(DISTINCT p."studentId")::int AS "students",
                     COALESCE(SUM(p."amountDue"), 0) AS "due",
-                    COALESCE(SUM(p."amountPaid"), 0) AS "paid",
+                    -- amountPaid tasdiq kutayotgan pulni ham o'z ichiga oladi
+                    -- (payments/paid-money.ts) va ustama undan hisoblangan.
+                    -- Ko'rinish uchun ikkiga ajratiladi: tasdiqlangan / kutilmoqda.
+                    COALESCE(SUM(p."amountPaid" - ${PENDING}), 0) AS "paid",
                     COALESCE(SUM(p."registryAmount"), 0) AS "registry",
-                    COALESCE(SUM(pr."pending"), 0) AS "pending",
-                    COALESCE(SUM(GREATEST(0, p."amountDue" - p."amountPaid" - COALESCE(pr."pending", 0))), 0) AS "unpaid"
+                    COALESCE(SUM(${PENDING}), 0) AS "pending",
+                    COALESCE(SUM(GREATEST(0, p."amountDue" - p."amountPaid")), 0) AS "unpaid"
                FROM "groups" g
                JOIN "payments" p ON p."groupId" = g."id" AND p."forMonth" = $2
-               LEFT JOIN LATERAL (
-                 SELECT SUM(r."amount") AS "pending" FROM "payment_receipts" r
-                  WHERE r."paymentId" = p."id" AND r."status" = 'pending'
-               ) pr ON TRUE
               WHERE g."id" = ANY($1)
               GROUP BY g."id", g."name"
               ORDER BY g."name"`,
@@ -216,8 +218,12 @@ export class StaffSalaryDetailsService {
       groups,
       totals,
       shares,
-      /** Hammasi to'lansa taxminan: hisoblangan + kutilayotgan + to'lanmagan ulushi. */
-      estimate: round2(calculated + shares.pending + shares.unpaid),
+      /**
+       * Hammasi to'lansa taxminan: hisoblangan + to'lanmagan ulushi. Tasdiq
+       * kutayotgan pul ulushi `calculated` ning ichida (pul olingan zahoti
+       * ustamaga kiradi) — ikkinchi marta qo'shilmaydi.
+       */
+      estimate: round2(calculated + shares.unpaid),
       advanceGiven,
       paidAmount: money.paidAmount,
       /** Shu oy uchun berilgan avans (+ jarima, berilgan pul) oylikdan shuncha ko'p. */
