@@ -84,3 +84,53 @@ export function pendingPartSql(alias = 'p'): string {
 export function confirmedPaidSql(alias = 'p'): string {
   return `(${alias}."amountPaid" - ${pendingPartSql(alias)})`;
 }
+
+/**
+ * BITTA TO'LOV QATORI PULINING KO'RINISHI — YAGONA FORMULA (2026-12-17).
+ *
+ *  - `confirmedAmount` — rahbar tasdiqlagan pul ("To'langan" ustuni);
+ *  - `pendingAmount`   — reception olgan, hali tasdiqlanmagan pul;
+ *  - `cashDebt`        — KASSA QARZI = shu qatordagi tasdiqlanmagan cheklar
+ *                        puli (pulni olgan xodim bo'ynida). `pendingAmount` dan
+ *                        farqi: `amountPaid` bilan cheklanmaydi — chekning bir
+ *                        qismi o'quvchi kreditiga (`creditAmount`) tushgan bo'lsa
+ *                        ham pul xodim qo'lida (prod payment 1956: chek 250 000,
+ *                        qarz 207 692, kredit 42 308 → kassa qarzi 250 000);
+ *  - `receivedAmount`  — `confirmed + pending` = `payments.amountPaid`;
+ *  - `payableNow`      — O'QUVCHIDAN OLINISHI KERAK = `amountDue − receivedAmount`;
+ *  - `remaining`       — eski maydon (`amountDue − confirmed`): o'quvchi qarzi +
+ *                        kassa qarzi. Eski front uchun saqlangan, "kassa qarzi"
+ *                        sifatida KO'RSATILMAYDI (prod: payment 2664 da 285 000
+ *                        chiqib qolgan, to'g'risi 85 000).
+ *
+ * Front bu raqamlarni o'zi hisoblamaydi — faqat ko'rsatadi.
+ */
+export interface PaymentMoneyView {
+  confirmedAmount: number;
+  pendingAmount: number;
+  receivedAmount: number;
+  cashDebt: number;
+  payableNow: number;
+  remaining: number;
+}
+
+export function paymentMoneyView(
+  amountDue: number,
+  amountPaid: number,
+  unconfirmedSum: number,
+): PaymentMoneyView {
+  const due = Number(amountDue ?? 0);
+  const receivedAmount = round2(Math.max(0, Number(amountPaid ?? 0)));
+  const { confirmed, pending } = splitPaidForView(
+    receivedAmount,
+    unconfirmedSum,
+  );
+  return {
+    confirmedAmount: confirmed,
+    pendingAmount: pending,
+    receivedAmount,
+    cashDebt: round2(Math.max(0, Number(unconfirmedSum ?? 0))),
+    payableNow: round2(Math.max(0, due - receivedAmount)),
+    remaining: round2(Math.max(0, due - confirmed)),
+  };
+}

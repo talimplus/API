@@ -11,6 +11,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import {
   splitPaidForView,
+  paymentMoneyView,
   unconfirmedRawSql,
 } from '@/modules/payments/paid-money';
 import {
@@ -1315,15 +1316,20 @@ export class PaymentsService {
     const months = await Promise.all(
       payments.map(async (p) => {
         const amountDue = Number(p.amountDue ?? 0);
-        // To'langan pul (`paid-money.ts`) — tasdiq kutayotgani ham ichida.
-        const receivedAmount = this.round2(Number(p.amountPaid ?? 0));
-        // Ko'rinish uchun: tasdiqlangan va hali tasdiq kutayotgan qism.
-        const { confirmed: amountPaid, pending: pendingAmount } =
-          splitPaidForView(receivedAmount, pendingMap.get(p.id) ?? 0);
-        // Kassa qarzi (ko'rinish): admin tasdiqlamagan pul ham ayirilmagan.
-        const remaining = this.round2(Math.max(0, amountDue - amountPaid));
-        // Shu oy uchun o'quvchidan hali olinishi kerak bo'lgan summa (qarz).
-        const payableNow = this.round2(Math.max(0, amountDue - receivedAmount));
+        // Yagona formula (`paid-money.ts` → `paymentMoneyView`).
+        const money = paymentMoneyView(
+          amountDue,
+          Number(p.amountPaid ?? 0),
+          pendingMap.get(p.id) ?? 0,
+        );
+        const {
+          confirmedAmount: amountPaid,
+          pendingAmount,
+          receivedAmount,
+          cashDebt,
+          remaining,
+          payableNow,
+        } = money;
 
         // Proratsiyani tushuntirish uchun dars sanoqlari (Payment'da saqlangan).
         const lessonsPlanned = p.lessonsPlanned ?? null;
@@ -1415,7 +1421,8 @@ export class PaymentsService {
           amountPaid, // admin tasdiqlagan, kassaga tushgan pul
           pendingAmount, // tasdiqlash kutayotgan receiptlar summasi
           receivedAmount, // amountPaid + pendingAmount (o'quvchi topshirgan)
-          remaining, // shu oy uchun kassa qarzi (amountDue - amountPaid)
+          cashDebt, // KASSA QARZI = pendingAmount (tasdiqlanmagan pul)
+          remaining, // eski maydon: amountDue - amountPaid (tasdiqlangan)
           payableNow, // shu oy uchun o'quvchidan olinishi kerak
           status: p.status,
           // ↓ proratsiyani tushuntirish uchun
@@ -5418,18 +5425,20 @@ export class PaymentsService {
         };
 
         const amountDue = Number(p.amountDue ?? 0);
-        // To'langan pul (`paid-money.ts`) — tasdiq kutayotgani ham ichida.
-        const receivedAmount = this.round2(Number(p.amountPaid ?? 0));
-        // Ko'rinish uchun: tasdiqlangan va hali tasdiq kutayotgan qism.
-        const { confirmed: amountPaid, pending: pendingAmount } =
-          splitPaidForView(
-            receivedAmount,
-            unconfirmedMap.get(Number(p.id)) ?? 0,
-          );
-        // Kassa qarzi (ko'rinish): tasdiqlanmagan pul ayirilmagan.
+        // Yagona formula (`paid-money.ts` → `paymentMoneyView`).
+        const {
+          confirmedAmount: amountPaid,
+          pendingAmount,
+          receivedAmount,
+          cashDebt,
+          payableNow,
+        } = paymentMoneyView(
+          amountDue,
+          Number(p.amountPaid ?? 0),
+          unconfirmedMap.get(Number(p.id)) ?? 0,
+        );
+        // Eski maydon (amountDue − tasdiqlangan); manfiy ham bo'lishi mumkin edi.
         const remainingAmount = this.round2(amountDue - amountPaid);
-        // O'quvchidan hali olinishi kerak bo'lgan summa (qarz).
-        const payableNow = this.round2(Math.max(0, amountDue - receivedAmount));
         // Pulni to'liq topshirgan (tasdiq kutayotgan) o'quvchi kechikkan emas.
         const isOverdue =
           !!hardDue &&
@@ -5462,6 +5471,7 @@ export class PaymentsService {
           remainingAmount,
           receivedAmount,
           payableNow,
+          cashDebt,
           refundedAmount: Number((p as any).refundedAmount ?? 0),
           pendingAmount,
           hasPendingReceipt: pending.pendingReceiptsCount > 0,

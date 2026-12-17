@@ -66,9 +66,18 @@ export class PaymentResponseDto {
   @ApiProperty({
     example: 100000.0,
     description:
-      'amountDue - amountPaid. Kassa qarzi: faqat admin TASDIQLAGAN pul ayiriladi.',
+      'amountDue - amountPaid (tasdiqlangan). = payableNow + cashDebt. Eski maydon — ' +
+      "kassa qarzi sifatida ko'rsatilmaydi (u — cashDebt).",
   })
   remainingAmount: number;
+
+  @ApiProperty({
+    example: 85000.0,
+    description:
+      "KASSA QARZI = pendingAmount: reception olgan, rahbar hali tasdiqlamagan pul " +
+      '(`paymentMoneyView`, paid-money.ts).',
+  })
+  cashDebt: number;
 
   @ApiProperty({
     example: 270000.0,
