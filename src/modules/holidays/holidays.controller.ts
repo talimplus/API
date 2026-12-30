@@ -6,6 +6,7 @@ import {
   Param,
   ParseIntPipe,
   Post,
+  Put,
   Query,
   Req,
 } from '@nestjs/common';
@@ -57,6 +58,27 @@ export class HolidaysController {
   })
   create(@Body() dto: CreateHolidayDto, @Req() req: any) {
     return this.holidaysService.create(req.user, dto);
+  }
+
+  @Put(':id')
+  @RequirePermissions('schedule.manage')
+  @ApiOperation({
+    summary: 'Bayram kunini tahrirlash',
+    description:
+      "To'liq forma yuboriladi. Bayramga YANGI qo'shilayotgan kunda davomat " +
+      "yozilgan bo'lsa — 422. Sana yoki filial o'zgarsa ochiq to'lovlar qayta " +
+      "hisoblanadi. Filial xodimi faqat o'z filialining bayramini tahrirlaydi.",
+  })
+  @ApiBody({ type: CreateHolidayDto })
+  @ApiOkResponse({
+    description: '{ id, centerId, fromDate, toDate, name, createdAt }',
+  })
+  update(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: CreateHolidayDto,
+    @Req() req: any,
+  ) {
+    return this.holidaysService.update(req.user, id, dto);
   }
 
   @Delete(':id')

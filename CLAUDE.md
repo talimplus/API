@@ -217,13 +217,14 @@ Uchalasi ham "o'tgan darslar o'tgan holicha qoladi" tamoyili bo'yicha:
   `GroupTimelineService`): yuqoridagi tarix jadvallari + narx, ko'chirilgan
   darslar va a'zolik oynalaridan yig'iladi (alohida audit jadvali yo'q). Status
   va xona tarixi saqlanmaydi; kim o'zgartirgani faqat pauza/dars ko'chirishda bor.
-- **Bayram kunlari** (`holidays`, `HolidaysModule`, `GET/POST/DELETE /holidays`):
+- **Bayram kunlari** (`holidays`, `HolidaysModule`, `GET/POST/PUT/DELETE /holidays`):
   butun tashkilot (`centerId = null`) yoki bitta filial. Bu kunlarda hech bir
   guruhda dars yo'q (jurnal, davomat, kechikish, syllabus). To'lovda bayram
   darslari **rejadan ham** chiqariladi — oylik narx **o'zgarmaydi** (pauzadan
   farqi shu). `ensureGroupHolidays` guruhga yuklaydi; lesson-dates javobida
   `holidays` (oraliqdagi). Ruxsat: ko'rish `schedule.view|groups.view|attendance.view`,
-  boshqarish `schedule.manage`. Davomat yozilgan kun — 422.
+  boshqarish `schedule.manage`. Davomat yozilgan kun — 422 (tahrirlashda faqat
+  yangi qo'shilgan kunlar tekshiriladi; faqat nom o'zgarsa qayta hisob yo'q).
 - Pauza: `GET/POST/DELETE /groups/:id/pauses` (`groups.view` / `groups.update`),
   `GroupPausesService`. Sabab majburiy, davrlar kesishmaydi, davomat yozilgan kunni
   to'xtatib bo'lmaydi (422). Qo'shilganda/o'chirilganda guruh to'lovlari (PAID ham)
