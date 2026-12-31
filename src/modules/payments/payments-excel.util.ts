@@ -15,6 +15,8 @@ export interface PaymentExcelRow {
   /** Oxirgi to'lov sanasi, DD.MM.YYYY. */
   paidOn: string;
   checkNo: string;
+  /** Davlat reestri oyi — "Imzo" ustunida "Reestr" yoziladi. */
+  isRegistry: boolean;
 }
 
 const MONTH_NAMES = [
@@ -137,7 +139,11 @@ function addMonthSheet(
   paint(header, BLACK, WHITE);
 
   rows.forEach((r, index) => {
-    const row = sheet.addRow({ no: index + 1, ...r, sign: '' });
+    const row = sheet.addRow({
+      no: index + 1,
+      ...r,
+      sign: r.isRegistry ? 'Reestr' : '',
+    });
     paint(row, index % 2 ? WHITE : GREY);
     if (r.discount > 0) row.getCell('discount').fill = fill(YELLOW);
     row.getCell('debt').fill = fill(r.debt > 0 ? RED : GREEN);

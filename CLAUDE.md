@@ -492,7 +492,7 @@ rad etilsa pul qaytarib olinadi (yuqoridagi "yagona qoida").
 
 **Eksport:** `GET /payments/export` — ExcelJS (`payments-excel.util.ts`), `Content-Disposition` orqali fayl nomi.
 Har oy alohida varaq; ustunlar: №, Ism Familiya, Narxi, Cheg, Berdi, Qarz, T-sana, Kv-ya, Imzo (`teacherId` bo'lmasa
-yana O'qituvchi). Narxi − Cheg − Berdi = Qarz; reestr qatorida Narxi = o'quvchining o'z qismi.
+yana O'qituvchi). Narxi − Cheg − Berdi = Qarz; reestr qatorida Narxi = o'quvchining o'z qismi, Imzo ustunida "Reestr".
 
 ### 6.4 O'qituvchi daromadi va maoshlar
 

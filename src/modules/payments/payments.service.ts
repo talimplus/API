@@ -5637,6 +5637,7 @@ export class PaymentsService {
         debt: Number(p.payableNow ?? 0),
         paidOn: receipt?.paidOn ?? '',
         checkNo: receipt?.checkNo ?? '',
+        isRegistry: !!p.isRegistry,
       });
     }
     excelRows.sort(
