@@ -510,6 +510,40 @@ export class TeacherEarningsService {
   }
 
   /**
+   * Har bir qator pulidan o'qituvchi(lar)ga tegishli ulush (0..1, kirish
+   * tartibida): shu oyda amaldagi foiz, oy o'rtasida o'qituvchi almashgan
+   * bo'lsa — darslar bo'yicha. Excel'dagi Mentor / Markaz qatorlari uchun.
+   */
+  async teacherShareRates(
+    groupId: number,
+    month: string, // YYYY-MM-01
+    studentIds: number[],
+  ): Promise<number[]> {
+    const fractions = await this.teacherFractionsForRows(
+      groupId,
+      month,
+      studentIds,
+    );
+    const ids = [...new Set(fractions.flatMap((f) => [...f.keys()]))];
+    const percents = new Map<number, number>();
+    for (const id of ids) {
+      const teacher = await this.userRepo.findOne({ where: { id } });
+      if (!teacher) continue;
+      const pay = await this.userPayService.getForMonth(teacher, month);
+      percents.set(
+        id,
+        Math.max(0, Math.min(100, Number(pay.commissionPercentage ?? 0))),
+      );
+    }
+    return fractions.map((f) => {
+      let rate = 0;
+      for (const [id, part] of f)
+        rate += (part * (percents.get(id) ?? 0)) / 100;
+      return rate;
+    });
+  }
+
+  /**
    * O'qituvchining ish oyi uchun daromadini hisoblaydi va saqlaydi.
    * - komissiya — shu oy uchun o'quvchilardan tushgan pul (PAID + PARTIAL);
    * - oylik berib bo'lingan (PAID) oy **muzlatiladi**: undan keyin tushgan pul

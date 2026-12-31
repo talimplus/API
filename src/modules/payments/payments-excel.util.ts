@@ -17,6 +17,8 @@ export interface PaymentExcelRow {
   checkNo: string;
   /** Davlat reestri oyi — "Imzo" ustunida "Reestr" yoziladi. */
   isRegistry: boolean;
+  /** `paid` dan o'qituvchiga tegishli qism (foizi bo'yicha); qolgani — markazga. */
+  teacherShare: number;
 }
 
 const MONTH_NAMES = [
@@ -39,7 +41,7 @@ const BLACK = 'FF000000';
 const WHITE = 'FFFFFFFF';
 const GREY = 'FFD9D9D9';
 const YELLOW = 'FFFFFF66';
-const RED = 'FFFF9999';
+const RED = 'FFE00000';
 const MONEY_KEYS = ['price', 'discount', 'paid', 'debt'];
 
 const fill = (argb: string): ExcelJS.Fill => ({
@@ -146,7 +148,9 @@ function addMonthSheet(
     });
     paint(row, index % 2 ? WHITE : GREY);
     if (r.discount > 0) row.getCell('discount').fill = fill(YELLOW);
-    row.getCell('debt').fill = fill(r.debt > 0 ? RED : GREEN);
+    const debt = row.getCell('debt');
+    debt.fill = fill(r.debt > 0 ? RED : GREEN);
+    if (r.debt > 0) debt.font = { bold: true, color: { argb: WHITE } };
   });
   if (rows.length) {
     sheet.autoFilter = {
@@ -165,4 +169,10 @@ function addMonthSheet(
     debt: sum((r) => r.debt),
   });
   paint(total, GREEN, WHITE);
+
+  // Berdi = Mentor + Markaz.
+  const paid = sum((r) => r.paid);
+  const mentor = Math.round(sum((r) => r.teacherShare));
+  paint(sheet.addRow({ student: 'Mentor', paid: mentor }), GREEN, WHITE);
+  paint(sheet.addRow({ student: 'Markaz', paid: paid - mentor }), GREEN, WHITE);
 }

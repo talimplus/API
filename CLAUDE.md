@@ -493,6 +493,8 @@ rad etilsa pul qaytarib olinadi (yuqoridagi "yagona qoida").
 **Eksport:** `GET /payments/export` — ExcelJS (`payments-excel.util.ts`), `Content-Disposition` orqali fayl nomi.
 Har oy alohida varaq; ustunlar: №, Ism Familiya, Narxi, Cheg, Berdi, Qarz, T-sana, Kv-ya, Imzo (`teacherId` bo'lmasa
 yana O'qituvchi). Narxi − Cheg − Berdi = Qarz; reestr qatorida Narxi = o'quvchining o'z qismi, Imzo ustunida "Reestr".
+Pastda Jami / Mentor / Markaz: Mentor = Berdi × shu oydagi o'qituvchi foizi (`teacherShareRates`; tasdiqlanmagan pul ham,
+reestr ulushisiz — shuning uchun oylikdan farq qilishi mumkin), Markaz = qolgani.
 
 ### 6.4 O'qituvchi daromadi va maoshlar
 

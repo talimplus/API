@@ -5622,6 +5622,7 @@ export class PaymentsService {
     const lastReceipts = await this.lastReceiptByPayment(
       rows.map((p: any) => Number(p.id)),
     );
+    const teacherRates = await this.teacherRateByPayment(rows);
     const excelRows: PaymentExcelRow[] = [];
     for (const p of rows as any[]) {
       const { price, discount } = await this.excelPriceParts(p);
@@ -5638,6 +5639,8 @@ export class PaymentsService {
         paidOn: receipt?.paidOn ?? '',
         checkNo: receipt?.checkNo ?? '',
         isRegistry: !!p.isRegistry,
+        teacherShare:
+          Number(p.receivedAmount ?? 0) * (teacherRates.get(Number(p.id)) ?? 0),
       });
     }
     excelRows.sort(
@@ -5659,6 +5662,29 @@ export class PaymentsService {
       }),
       fileName: this.buildPaymentsExportFileName(filters),
     };
+  }
+
+  /** To'lov → shu puldan o'qituvchiga tegishli ulush (0..1), guruh-oy bo'yicha. */
+  private async teacherRateByPayment(
+    rows: any[],
+  ): Promise<Map<number, number>> {
+    const byGroupMonth = new Map<string, any[]>();
+    for (const p of rows) {
+      if (!p.groupId || !(Number(p.receivedAmount ?? 0) > 0)) continue;
+      const key = `${p.groupId}|${dayjs(p.forMonth).format('YYYY-MM-01')}`;
+      byGroupMonth.set(key, [...(byGroupMonth.get(key) ?? []), p]);
+    }
+    const rates = new Map<number, number>();
+    for (const [key, list] of byGroupMonth) {
+      const [groupId, month] = key.split('|');
+      const shares = await this.teacherEarningsService.teacherShareRates(
+        Number(groupId),
+        month,
+        list.map((p) => Number(p.studentId)),
+      );
+      list.forEach((p, i) => rates.set(Number(p.id), shares[i]));
+    }
+    return rates;
   }
 
   private fullNameOf(
