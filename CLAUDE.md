@@ -490,7 +490,9 @@ rad etilsa pul qaytarib olinadi (yuqoridagi "yagona qoida").
   qabul paytida snapshot olinadi.
 - Ortiqcha pul: `amountDue` pasaysa `amountPaid` kesiladi va farq `creditAmount` ga yoziladi.
 
-**Eksport:** `GET /payments/export` — ExcelJS, `Content-Disposition` orqali fayl nomi.
+**Eksport:** `GET /payments/export` — ExcelJS (`payments-excel.util.ts`), `Content-Disposition` orqali fayl nomi.
+Har oy alohida varaq; ustunlar: №, Ism Familiya, Narxi, Cheg, Berdi, Qarz, T-sana, Kv-ya, Imzo (`teacherId` bo'lmasa
+yana O'qituvchi). Narxi − Cheg − Berdi = Qarz; reestr qatorida Narxi = o'quvchining o'z qismi.
 
 ### 6.4 O'qituvchi daromadi va maoshlar
 
@@ -1076,6 +1078,10 @@ Migratsiyalar `…079`, `…080` (belgi kun aniqligida, `payments.registryLesson
   ularga tegmaydi). Qolgan darslar uchun o'quvchi oddiy qoida bilan to'laydi (shaxsiy narx, foiz
   chegirma; summadagi chegirma — o'z darslari ulushida, proporsional). Butun oy reestrda —
   `amountDue = 0`, status `paid`.
+- **Kelmagan dars uchun davlat pul bermaydi** (2026-12-31): reestr kunida davomat `absent` yoki `excused` bo'lsa
+  dars `registryLessons` ga kirmaydi (`missedLessonDates`, ko'chirilgan dars asl sanasi bilan). O'quvchi ham bu
+  dars uchun to'lamaydi; hammasi qoldirilgan oy ham `isRegistry = true` qoladi. Davomat saqlansa/o'chirilsa —
+  `recalculateRegistryForAttendance`. Belgilanmagan dars hisoblanadi. Oddiy o'quvchilarga ta'siri yo'q.
 - **O'qituvchi**: komissiya asosi = `amountPaid + registryAmount` (`sumPaidForGroupMonth`,
   `splitPaidForGroupMonth`). Pul tushishini kutmaydi — qator yaratilganda/qayta hisoblanganda
   daromad darhol qayta hisoblanadi. O'qituvchi almashgan oyda — darslar bo'yicha bo'linadi.

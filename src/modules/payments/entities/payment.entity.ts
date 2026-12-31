@@ -113,11 +113,11 @@ export class Payment {
   @Column({ default: false })
   isRegistry: boolean;
 
-  /** Reestr oyi: guruh narxi × (billable / planned). Oddiy oyda 0. */
+  /** Reestr oyi: guruh narxi × (registryLessons / planned). Oddiy oyda 0. */
   @Column({ type: 'numeric', precision: 14, scale: 2, default: 0 })
   registryAmount: number;
 
-  /** Shu oyning reestrga tushgan darslari (belgi oy o'rtasidan bo'lsa — qismi). */
+  /** Davlat to'laydigan reestr darslari ("kelmadi" va "sababli" darslar kirmaydi). */
   @Column({ type: 'int', default: 0 })
   registryLessons: number;
 

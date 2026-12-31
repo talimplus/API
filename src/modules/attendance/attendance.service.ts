@@ -704,8 +704,9 @@ export class AttendanceService {
 
     await this.logChanges(group, dto.lessonDate, upsertRows, previousStatuses);
 
-    // Davomat to'lov summasini O'ZGARTIRMAYDI — faqat `lessonsExcused`
-    // (ma'lumot) yangilanadi. Xato davomat saqlanishini to'xtatmaydi.
+    // Davomat o'quvchi to'lovini O'ZGARTIRMAYDI — faqat `lessonsExcused`
+    // (ma'lumot) yangilanadi; reestr qatorlarida esa davlat puli ham.
+    // Xato davomat saqlanishini to'xtatmaydi.
     const affectedStudentIds = Array.from(
       new Set(dto.items.map((i) => i.studentId)),
     );
@@ -724,6 +725,8 @@ export class AttendanceService {
         );
       }
     }
+
+    await this.recalcRegistry(groupId, affectedStudentIds, dto.lessonDate);
 
     // Kelmagan / kechikkanlar bo'yicha ota-onaga xabar (sozlamada yoqilgan
     // bo'lsa). "O't va unut" — Telegram ishlamasa davomat baribir saqlangan.
@@ -835,13 +838,27 @@ export class AttendanceService {
       ],
       new Map([[dto.studentId, row.status]]),
     );
-    // Sababli darslar soni (ma'lumot) yangilanadi; summa o'zgarmaydi.
+    // Sababli darslar soni (ma'lumot) yangilanadi; o'quvchi to'lovi o'zgarmaydi.
     await this.paymentsService
       .recalcPaymentForAttendanceChange(dto.studentId, groupId, dto.lessonDate)
       .catch((e) =>
         this.logger.warn(`Davomat o'chirilgach to'lov: ${e?.message ?? e}`),
       );
+    await this.recalcRegistry(groupId, [dto.studentId], dto.lessonDate);
     return { cleared: true };
+  }
+
+  /** Reestr o'quvchisi kelmagan dars uchun davlat pul bermaydi. */
+  private async recalcRegistry(
+    groupId: number,
+    studentIds: number[],
+    lessonDate: string,
+  ) {
+    await this.paymentsService
+      .recalculateRegistryForAttendance(groupId, studentIds, lessonDate)
+      .catch((e) =>
+        this.logger.warn(`Davomatdan keyin reestr hisobi: ${e?.message ?? e}`),
+      );
   }
 
   /** Guruhning hozirgi va oldingi o'qituvchilari (`group_teacher_periods`). */

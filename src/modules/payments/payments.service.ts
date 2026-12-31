@@ -78,7 +78,10 @@ import { User } from '@/modules/users/entities/user.entity';
 import { TelegramNotifierService } from '@/modules/telegram/telegram-notifier.service';
 import { StudentEventsService } from '@/modules/student-history/student-events.service';
 import { StudentEventType } from '@/modules/student-history/student-timeline.enums';
-import * as ExcelJS from 'exceljs';
+import {
+  PaymentExcelRow,
+  buildPaymentsWorkbook,
+} from '@/modules/payments/payments-excel.util';
 
 /**
  * GET /payments va GET /payments/export bir xil filterlarni qabul qiladi.
@@ -108,12 +111,6 @@ export interface PaymentListFilters {
   /** Oraliq oxiri (YYYY-MM-DD yoki YYYY-MM). Faqat o'zi ham berilishi mumkin. */
   dateTo?: string;
 }
-
-const PAYMENT_STATUS_LABELS: Record<PaymentStatus, string> = {
-  [PaymentStatus.PAID]: "To'langan",
-  [PaymentStatus.UNPAID]: "To'lanmagan",
-  [PaymentStatus.PARTIAL]: "Qisman to'langan",
-};
 
 /** Oy (va guruh) uchun hisoblangan chegirma: foizlar va summalar yig'indisi. */
 /** Qayta hisoblashda o'zgargan (yoki o'chadigan) bitta to'lov qatori. */
@@ -2811,6 +2808,30 @@ export class PaymentsService {
   }
 
   /**
+   * `dates` ichidan o'quvchi kelmagan ("kelmadi" yoki "sababli") darslar.
+   * Boshqa kunga ko'chirilgan dars davomati yangi sanada yoziladi — u jadvaldagi
+   * asl sanasiga qaytariladi.
+   */
+  private async missedLessonDates(
+    groupId: number,
+    studentId: number,
+    dates: string[],
+  ): Promise<Set<string>> {
+    if (!dates.length) return new Set();
+    const rows: { date: string }[] = await this.dataSource.query(
+      `SELECT TO_CHAR(COALESCE(o."fromDate", a."lessonDate"), 'YYYY-MM-DD') AS "date"
+         FROM "attendance" a
+         LEFT JOIN "attendance_lesson_overrides" o
+           ON o."groupId" = a."groupId" AND o."toDate" = a."lessonDate"
+        WHERE a."groupId" = $1 AND a."studentId" = $2
+          AND a."status" IN ('absent', 'excused')
+          AND COALESCE(o."fromDate", a."lessonDate") = ANY($3::date[])`,
+      [groupId, studentId, dates],
+    );
+    return new Set(rows.map((r) => r.date));
+  }
+
+  /**
    * Single source of truth for one payment's monthly billing.
    * Combines schedule-based lesson counts, EXCUSED deductions and discounts.
    */
@@ -2845,7 +2866,7 @@ export class PaymentsService {
     isRegistry: boolean;
     /** Reestr oyida o'qituvchi foizi olinadigan summa: guruh narxi × darslar ulushi. */
     registryAmount: number;
-    /** Reestrga tushgan darslar (oy o'rtasidan boshlansa — qismi). */
+    /** Reestr darslaridan pul hisoblanadigani (o'quvchi kelmaganlari chiqarilgan). */
     registryLessons: number;
   }> {
     const {
@@ -2916,6 +2937,7 @@ export class PaymentsService {
     const { lessonsPlanned } = counts;
     let { lessonsBillable, billableDates } = counts;
 
+    let isRegistry = false;
     let registryLessons = 0;
     let registryAmount = 0;
     let selfDates = billableDates;
@@ -2933,7 +2955,15 @@ export class PaymentsService {
         : billableDates;
       const registryDates = all.filter(isRegistryDay);
       if (registryDates.length) {
-        registryLessons = registryDates.length;
+        isRegistry = true;
+        // Davlat kelmagan o'quvchi uchun pul bermaydi: "kelmadi" / "sababli"
+        // darslar summaga kirmaydi (o'quvchi ham bu darslar uchun to'lamaydi).
+        const missed = await this.missedLessonDates(
+          group.id,
+          student.id,
+          registryDates,
+        );
+        registryLessons = registryDates.filter((d) => !missed.has(d)).length;
         const groupFee = await this.resolveGroupFeeForMonth(group, forMonth);
         registryAmount = this.round2(
           groupFee * (registryLessons / lessonsPlanned),
@@ -2944,7 +2974,6 @@ export class PaymentsService {
         lessonsBillable = billableDates.length;
       }
     }
-    const isRegistry = registryLessons > 0;
 
     // EXCUSED (sababli) darslar endi to'lovni kamaytirmaydi (Req1) — faqat
     // ma'lumot uchun sanaymiz. Kamaytirish faqat qo'lda (manualExcludedAmount)
@@ -4807,11 +4836,48 @@ export class PaymentsService {
   }
 
   /**
+   * Davomat o'zgardi: shu oydagi REESTR qatorlarida davlat puli (o'qituvchi
+   * ulushi) qayta hisoblanadi — kelmagan dars uchun pul yo'q. Oddiy
+   * o'quvchilar qatoriga tegmaydi. Butun guruh bir chaqiruvda: o'qituvchi
+   * daromadi bir marta qayta hisoblanadi.
+   */
+  async recalculateRegistryForAttendance(
+    groupId: number,
+    studentIds: number[],
+    lessonDate: string,
+  ): Promise<void> {
+    if (!studentIds.length) return;
+    // Ko'chirilgan dars asl sanasining oyiga tegishli.
+    const [moved] = await this.dataSource.query(
+      `SELECT TO_CHAR("fromDate", 'YYYY-MM-DD') AS "from"
+         FROM "attendance_lesson_overrides"
+        WHERE "groupId" = $1 AND "toDate" = $2::date`,
+      [groupId, lessonDate],
+    );
+    const forMonth = dayjs(moved?.from ?? lessonDate).format('YYYY-MM-01');
+    this.resetBillingCaches();
+    this.joinedAtCache.clear();
+    this.enrollmentsService.clearCache();
+    const payments = await this.paymentRepo
+      .createQueryBuilder('payments')
+      .leftJoinAndSelect('payments.student', 'student')
+      .leftJoinAndSelect('payments.group', 'group')
+      .leftJoinAndSelect('group.schedules', 'schedule')
+      .where('payments.isRegistry = true')
+      .andWhere('payments.groupId = :groupId', { groupId })
+      .andWhere('payments.studentId IN (:...studentIds)', { studentIds })
+      .andWhere('payments.forMonth = :forMonth', { forMonth })
+      .getMany();
+    await this.recalcOpenPaymentRows(payments);
+  }
+
+  /**
    * Davomat o'zgargandan keyin (student, group, oy) qatorini yangilaydi.
    *
    * Sababli dars ham, kelmagan dars ham to'lovni KAMAYTIRMAYDI (Req1) —
    * shuning uchun bu yerda summa qayta hisoblanmaydi, faqat ma'lumot uchun
-   * `lessonsExcused` yangilanadi. Ilgari bu metod butun qatorni (PAID ham)
+   * `lessonsExcused` yangilanadi (reestr qatorlari bundan mustasno —
+   * `recalculateRegistryForAttendance`). Ilgari bu metod butun qatorni (PAID ham)
    * bugungi narx/oyna bilan qayta hisoblardi: o'tgan oyning davomati
    * tuzatilsa, to'langan oy "qaytariladigan pul"ga aylanib ketishi mumkin edi.
    */
@@ -5535,6 +5601,7 @@ export class PaymentsService {
    * 📊 Filterlangan to'lovlarni Excel (.xlsx) fayl sifatida qaytaradi.
    * Filterlar GET /payments bilan bir xil, ya'ni frontend qanday ko'rsatsa,
    * export ham aynan shu ro'yxatni beradi (paginatsiyasiz — barcha natijalar).
+   * Ustunlar — markaz daftari kabi (`payments-excel.util.ts`), har oy alohida varaq.
    */
   async exportToExcel(
     organizationId: number,
@@ -5552,213 +5619,117 @@ export class PaymentsService {
 
     const rows = await this.enrichPayments(data);
 
-    const workbook = new ExcelJS.Workbook();
-    workbook.created = new Date();
-    const sheet = workbook.addWorksheet("To'lovlar", {
-      views: [{ state: 'frozen', ySplit: 3 }],
-    });
-
-    const columns = [
-      { header: '№', key: 'no', width: 6 },
-      { header: "O'quvchi", key: 'student', width: 28 },
-      { header: 'Telefon', key: 'phone', width: 16 },
-      { header: 'Guruh', key: 'group', width: 24 },
-      { header: "O'qituvchi", key: 'teacher', width: 24 },
-      { header: 'Oy', key: 'forMonth', width: 10 },
-      { header: 'Chegirma %', key: 'discount', width: 12 },
-      { header: "To'lanishi kerak", key: 'amountDue', width: 18 },
-      { header: "To'langan", key: 'amountPaid', width: 16 },
-      { header: 'Tasdiq kutilmoqda', key: 'pendingAmount', width: 18 },
-      { header: 'Qaytarilgan', key: 'refundedAmount', width: 16 },
-      { header: 'Qoldiq', key: 'remainingAmount', width: 16 },
-      { header: 'Holat', key: 'status', width: 18 },
-      { header: "To'lov muddati", key: 'hardDueDate', width: 16 },
-      { header: 'Kechikkan', key: 'isOverdue', width: 12 },
-    ];
-    sheet.columns = columns;
-
-    // 1-qator: sarlavha, 2-qator: qo'llanilgan filterlar
-    sheet.spliceRows(1, 0, [], []);
-
-    const titleRow = sheet.getRow(1);
-    titleRow.getCell(1).value = "To'lovlar ro'yxati";
-    titleRow.getCell(1).font = { bold: true, size: 14 };
-    sheet.mergeCells(1, 1, 1, columns.length);
-
-    const filterRow = sheet.getRow(2);
-    filterRow.getCell(1).value = this.describePaymentFilters(filters, rows);
-    filterRow.getCell(1).font = {
-      italic: true,
-      size: 10,
-      color: { argb: 'FF666666' },
-    };
-    sheet.mergeCells(2, 1, 2, columns.length);
-
-    const headerRow = sheet.getRow(3);
-    headerRow.font = { bold: true };
-    headerRow.alignment = {
-      vertical: 'middle',
-      horizontal: 'center',
-      wrapText: true,
-    };
-    headerRow.eachCell((cell) => {
-      cell.fill = {
-        type: 'pattern',
-        pattern: 'solid',
-        fgColor: { argb: 'FFEFEFEF' },
-      };
-      cell.border = { bottom: { style: 'thin', color: { argb: 'FFBFBFBF' } } };
-    });
-
-    rows.forEach((p: any, index: number) => {
-      sheet.addRow({
-        no: index + 1,
-        student: [p.student?.firstName, p.student?.lastName]
-          .filter(Boolean)
-          .join(' '),
-        phone: p.student?.phone ?? '',
-        group: p.group?.name ?? '',
-        teacher: p.group?.teacher
-          ? [p.group.teacher.firstName, p.group.teacher.lastName]
-              .filter(Boolean)
-              .join(' ')
-          : '',
-        forMonth: p.forMonth ? dayjs(p.forMonth).format('YYYY-MM') : '',
-        discount: Number(p.discountPercentApplied ?? 0),
-        amountDue: Number(p.amountDue ?? 0),
-        amountPaid: Number(p.amountPaid ?? 0),
-        pendingAmount: Number(p.pendingAmount ?? 0),
-        refundedAmount: Number(p.refundedAmount ?? 0),
-        remainingAmount: Number(p.remainingAmount ?? 0),
-        status: PAYMENT_STATUS_LABELS[p.status as PaymentStatus] ?? p.status,
-        hardDueDate: p.hardDueDate ?? '',
-        isOverdue: p.isOverdue ? 'Ha' : "Yo'q",
+    const lastReceipts = await this.lastReceiptByPayment(
+      rows.map((p: any) => Number(p.id)),
+    );
+    const excelRows: PaymentExcelRow[] = [];
+    for (const p of rows as any[]) {
+      const { price, discount } = await this.excelPriceParts(p);
+      const receipt = lastReceipts.get(Number(p.id));
+      excelRows.push({
+        month: dayjs(p.forMonth).format('YYYY-MM'),
+        student: this.fullNameOf(p.student),
+        teacher: this.fullNameOf(p.group?.teacher),
+        price,
+        discount,
+        // Chek yozilgan zahoti pul to'langan (`paid-money.ts`).
+        paid: Number(p.receivedAmount ?? 0),
+        debt: Number(p.payableNow ?? 0),
+        paidOn: receipt?.paidOn ?? '',
+        checkNo: receipt?.checkNo ?? '',
       });
-    });
+    }
+    excelRows.sort(
+      (a, b) =>
+        a.teacher.localeCompare(b.teacher) ||
+        a.student.localeCompare(b.student),
+    );
 
-    // Jami qatori
-    const totalRow = sheet.addRow({
-      student: 'JAMI',
-      amountDue: rows.reduce(
-        (a: number, p: any) => a + Number(p.amountDue ?? 0),
-        0,
-      ),
-      amountPaid: rows.reduce(
-        (a: number, p: any) => a + Number(p.amountPaid ?? 0),
-        0,
-      ),
-      pendingAmount: rows.reduce(
-        (a: number, p: any) => a + Number(p.pendingAmount ?? 0),
-        0,
-      ),
-      refundedAmount: rows.reduce(
-        (a: number, p: any) => a + Number(p.refundedAmount ?? 0),
-        0,
-      ),
-      remainingAmount: rows.reduce(
-        (a: number, p: any) => a + Number(p.remainingAmount ?? 0),
-        0,
-      ),
-    });
-    totalRow.font = { bold: true };
-    totalRow.eachCell((cell) => {
-      cell.border = { top: { style: 'thin', color: { argb: 'FFBFBFBF' } } };
-    });
-
-    // Pul ustunlariga format
-    for (const key of [
-      'amountDue',
-      'amountPaid',
-      'pendingAmount',
-      'refundedAmount',
-      'remainingAmount',
-    ]) {
-      sheet.getColumn(key).numFmt = '#,##0';
+    let teacherName: string | null = null;
+    if (filters.teacherId) {
+      // Ism faqat filtrlangan (o'z tashkiloti) qatorlaridan olinadi.
+      teacherName = excelRows[0]?.teacher || `#${filters.teacherId}`;
     }
 
-    const buffer = (await workbook.xlsx.writeBuffer()) as unknown as Buffer;
-
     return {
-      buffer: Buffer.from(buffer),
+      buffer: await buildPaymentsWorkbook(excelRows, {
+        teacherName,
+        emptyMonth: filters.forMonth ?? dayjs().format('YYYY-MM'),
+      }),
       fileName: this.buildPaymentsExportFileName(filters),
     };
   }
 
-  /**
-   * Excel'ning 2-qatoriga yoziladigan "qo'llanilgan filterlar" matni.
-   */
-  private describePaymentFilters(
-    filters: PaymentListFilters,
-    rows: any[],
+  private fullNameOf(
+    person?: { firstName?: string; lastName?: string } | null,
   ): string {
-    const parts: string[] = [];
+    return [person?.firstName, person?.lastName].filter(Boolean).join(' ');
+  }
 
-    if (filters.forMonth) parts.push(`Oy: ${filters.forMonth}`);
-
-    if (filters.dateFrom || filters.dateTo) {
-      const { from, to } = this.normalizePeriodRange(
-        filters.dateFrom,
-        filters.dateTo,
+  /** Har bir to'lovning oxirgi (rad etilmagan) cheki: sanasi va raqami. */
+  private async lastReceiptByPayment(
+    ids: number[],
+  ): Promise<Map<number, { paidOn: string; checkNo: string }>> {
+    if (!ids.length) return new Map();
+    const rows: { paymentId: number; paidOn: string; checkNo: string }[] =
+      await this.dataSource.query(
+        `SELECT DISTINCT ON (r."paymentId") r."paymentId",
+                TO_CHAR(COALESCE(r."paidAt"::timestamp, r."receivedAt", r."createdAt"),
+                        'DD.MM.YYYY') AS "paidOn",
+                COALESCE(r."checkNo", '') AS "checkNo"
+           FROM "payment_receipts" r
+          WHERE r."paymentId" = ANY($1::int[]) AND r."status" <> 'rejected'
+          ORDER BY r."paymentId",
+                   COALESCE(r."receivedAt", r."createdAt") DESC, r."id" DESC`,
+        [ids],
       );
-      const fromLabel = from ? dayjs(from).format('YYYY-MM') : null;
-      const toLabel = to ? dayjs(to).format('YYYY-MM') : null;
+    return new Map(rows.map((r) => [Number(r.paymentId), r]));
+  }
 
-      if (fromLabel && toLabel) {
-        parts.push(`Oraliq: ${fromLabel} — ${toLabel}`);
-      } else if (fromLabel) {
-        parts.push(`Oraliq: ${fromLabel} dan boshlab`);
-      } else {
-        parts.push(`Oraliq: ${toLabel} gacha`);
-      }
+  /**
+   * Excel uchun chegirmasiz narx (o'quvchi darslari ulushida) va chegirma.
+   * Chegirma = narx − `amountDue` (qo'lda chiqarilgan summa ham shu yerda),
+   * shuning uchun Narxi − Cheg − Berdi doim qarzga teng chiqadi.
+   */
+  private async excelPriceParts(
+    p: any,
+  ): Promise<{ price: number; discount: number }> {
+    const due = Number(p.amountDue ?? 0);
+    const planned = Number(p.lessonsPlanned ?? 0);
+    // Reestr oyi: davlat qoplagan qism — chegirma emas, narxga kirmaydi.
+    if (p.isRegistry || !planned || !p.group || !p.student) {
+      return { price: due, discount: 0 };
     }
-
-    if (filters.teacherId) {
-      const teacher = rows.find(
-        (p: any) => Number(p.group?.teacher?.id) === Number(filters.teacherId),
-      )?.group?.teacher;
-      parts.push(
-        `O'qituvchi: ${
-          teacher
-            ? [teacher.firstName, teacher.lastName].filter(Boolean).join(' ')
-            : `#${filters.teacherId}`
-        }`,
-      );
+    const month = dayjs(p.forMonth).format('YYYY-MM-01');
+    const feePeriods = await this.getGroupFeePeriods(p.student.id, p.groupId);
+    if (
+      feePeriods.some(
+        (f) =>
+          f.fromMonth > month && f.fromMonth.slice(0, 7) === month.slice(0, 7),
+      )
+    ) {
+      // Shaxsiy narx oy o'rtasida o'zgargan — bitta "oylik narx" yo'q:
+      // chegirmasiz narx `amountDue` dan teskari hisoblanadi.
+      const keep = 1 - Number(p.discountPercentApplied ?? 0) / 100;
+      const beforePercent =
+        due +
+        Number(p.manualExcludedAmount ?? 0) +
+        Number(p.discountAmountApplied ?? 0);
+      const price = keep > 0 ? this.round2(beforePercent / keep) : due;
+      return { price, discount: this.round2(price - due) };
     }
-
-    if (filters.groupId) {
-      const group = rows.find(
-        (p: any) => Number(p.group?.id) === Number(filters.groupId),
-      )?.group;
-      parts.push(`Guruh: ${group?.name ?? `#${filters.groupId}`}`);
-    }
-
-    if (filters.studentId) {
-      const student = rows.find(
-        (p: any) => Number(p.student?.id) === Number(filters.studentId),
-      )?.student;
-      parts.push(
-        `O'quvchi: ${
-          student
-            ? [student.firstName, student.lastName].filter(Boolean).join(' ')
-            : `#${filters.studentId}`
-        }`,
-      );
-    }
-
-    if (filters.status) {
-      parts.push(
-        `Holat: ${PAYMENT_STATUS_LABELS[filters.status] ?? filters.status}`,
-      );
-    }
-
-    if (filters.overdueOnly) parts.push('Faqat kechikkanlar');
-    if (filters.pendingOnly) parts.push('Tasdiqlash kutilmoqda');
-    if (filters.search?.trim())
-      parts.push(`Qidiruv: "${filters.search.trim()}"`);
-
-    const applied = parts.length ? parts.join(' | ') : 'Filtersiz (barchasi)';
-
-    return `${applied} — ${rows.length} ta yozuv, yuklandi: ${dayjs().format('YYYY-MM-DD HH:mm')}`;
+    const personalFee = Number(
+      pickGroupFeeAt(feePeriods, month)?.monthlyFee ?? 0,
+    );
+    const fee =
+      personalFee > 0
+        ? personalFee
+        : await this.resolveGroupFeeForMonth(p.group, month);
+    const price = Math.max(
+      due,
+      this.round2((fee * Number(p.lessonsBillable ?? 0)) / planned),
+    );
+    return { price, discount: this.round2(price - due) };
   }
 
   private buildPaymentsExportFileName(filters: PaymentListFilters): string {
